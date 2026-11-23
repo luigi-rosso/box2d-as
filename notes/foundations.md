@@ -112,7 +112,8 @@ copies, so do not copy box3d-as code that relies on aliasing these.
   `B2_CHECK_DEF(def)` is `B2_ASSERT(def.internalValue == B2_SECRET_COOKIE)`.
   `b2FloatToIntSat`, `b2FloatToUIntSat` are C's float to int casts on arm64 (verified).
   `FLT_MAX`, `FLT_MIN`, `FLT_EPSILON`, `INFINITY`, `INT32_*`, `UINT*_MAX`.
-  `b2_lengthUnitsPerMeter` is an exported mutable global, read live.
+  `b2_lengthUnitsPerMeter` is a mutable global of `core.as`; the other `lib/` files read it live
+  through `b2GetLengthUnitsPerMeter()`.
   `b2Log(message)` takes a finished string.
 - `constants.as`: `B2_HUGE()`, `B2_LINEAR_SLOP()`, `B2_SPECULATIVE_DISTANCE()`,
   `B2_CONTACT_RECYCLE_DISTANCE()`, `B2_MAX_AABB_MARGIN()` are inline functions.

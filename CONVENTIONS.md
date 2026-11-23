@@ -68,7 +68,7 @@ stay unexported.
 | `const char* name` | `string` |
 | `typedef enum b2X { b2_a, b2_b }` | `export type b2X = i32;` plus `export const b2_a: b2X = 0;` for each enumerator, so call sites read as in C |
 | `#define B2_X 4` | `export const B2_X: i32 = 4;` |
-| `#define` that reads a runtime global (`B2_LINEAR_SLOP` uses `b2_lengthUnitsPerMeter`) | `@inline export function` with the same name, so it is evaluated at each use |
+| `#define` that reads a runtime global (`B2_LINEAR_SLOP` uses `b2_lengthUnitsPerMeter`) | `@inline export function` with the same name, so it is evaluated at each use. It reads the global through `b2GetLengthUnitsPerMeter()`, never directly: when the library ships as its own wasm module this file compiles into each file that uses it, and the build refuses a read of the library's variable from there |
 | fixed array member `b2Vec2 v[8]` | `FixedArray<b2Vec2, 8>` |
 | `b2Array(T)` | builtin `Array<T>`; `.count` is `.length` |
 

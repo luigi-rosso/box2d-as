@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: MIT
 // AnimaScript port of include/box2d/constants.h
 
-import { b2_lengthUnitsPerMeter } from "./core";
+import { b2GetLengthUnitsPerMeter } from "./core";
 import { B2_PI } from "./math_functions";
 
 /// Used to detect bad values. Positions greater than about 16km will have precision problems in
 /// single precision, so 100km as a limit should be fine in all cases.
 @inline
 export function B2_HUGE(): f32 {
-	return (100.0 * 1000.0) * b2_lengthUnitsPerMeter;
+	return (100.0 * 1000.0) * b2GetLengthUnitsPerMeter();
 }
 
 /// Maximum parallel workers. Used for some fixed size arrays.
@@ -29,7 +29,7 @@ export const B2_GRAPH_COLOR_COUNT: i32 = 24;
 /// @warning modifying this can have a significant impact on stability
 @inline
 export function B2_LINEAR_SLOP(): f32 {
-	return 0.005 * b2_lengthUnitsPerMeter;
+	return 0.005 * b2GetLengthUnitsPerMeter();
 }
 
 /// Maximum number of simultaneous worlds that can be allocated
@@ -64,7 +64,7 @@ export const B2_CONTACT_RECYCLE_COS_ANGLE: f32 = 0.98;
 /// @warning modifying this can have a significant impact on performance
 @inline
 export function B2_MAX_AABB_MARGIN(): f32 {
-	return 0.05 * b2_lengthUnitsPerMeter;
+	return 0.05 * b2GetLengthUnitsPerMeter();
 }
 
 /// For small objects the margin is limited to this fraction times the maximum extent

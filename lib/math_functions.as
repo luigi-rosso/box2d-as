@@ -5,7 +5,8 @@
 
 import { B2_ASSERT, B2_ASSERT_ENABLED, FLT_EPSILON, FLT_MIN } from "./core";
 
-export { b2SetLengthUnitsPerMeter, b2GetLengthUnitsPerMeter, b2_lengthUnitsPerMeter } from "./core";
+// Not C's extern b2_lengthUnitsPerMeter: a file outside the library reads it through the getter.
+export { b2SetLengthUnitsPerMeter, b2GetLengthUnitsPerMeter } from "./core";
 
 // math_types.h
 
