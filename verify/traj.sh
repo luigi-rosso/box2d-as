@@ -58,7 +58,7 @@ if [ ! -f "$here/../lib/box2d.as" ]; then
 	exit 2
 fi
 
-if ! "$RASC" "$here/scenes/traj.as" --path "$AS_STD" --lib "$AS_STD/assembly" --runtime frame \
+if ! "$RASC" "$here/scenes/traj.as" --root "$here/.." --path "$AS_STD" --lib "$AS_STD/assembly" --runtime frame \
 		$RASC_FLAGS -o "$wasm"; then
 	echo "rasc failed"
 	exit 2
