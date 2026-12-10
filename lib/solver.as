@@ -395,7 +395,7 @@ const ME_FELLASLEEP = offsetof<b2BodyMoveEvent>("fellAsleep");
 
 // Integrate velocities and apply damping
 @noinline
-unsafe function b2IntegrateVelocitiesTask(block: b2SolverBlock, context: b2StepContext): void {
+function b2IntegrateVelocitiesTask(block: b2SolverBlock, context: b2StepContext): void {
 	let states = b2ArrayData(context.states);
 	let sims = b2ArrayData(context.sims);
 
@@ -438,7 +438,7 @@ unsafe function b2IntegrateVelocitiesTask(block: b2SolverBlock, context: b2StepC
 }
 
 @noinline
-unsafe function b2IntegratePositionsTask(block: b2SolverBlock, context: b2StepContext): void {
+function b2IntegratePositionsTask(block: b2SolverBlock, context: b2StepContext): void {
 	let states = b2ArrayData(context.states);
 	let h = context.h;
 	let maxLinearSpeed = context.maxLinearVelocity;
@@ -508,7 +508,7 @@ class b2ContinuousContext {
 const B2_CORE_FRACTION: f32 = 0.25;
 
 // This is called from b2DynamicTree_OverlapAABB for continuous collision
-unsafe function b2ContinuousQueryCallback(proxyId: i32, userData: u64, continuousContext: b2ContinuousContext): bool {
+function b2ContinuousQueryCallback(proxyId: i32, userData: u64, continuousContext: b2ContinuousContext): bool {
 	let shapeId = <i32>userData;
 	let world = continuousContext.world!;
 	let fastShapeId = continuousContext.fastShapeId;
@@ -671,7 +671,7 @@ const b2_continuousContext = new b2ContinuousContext();
 }
 
 // Continuous collision of dynamic versus static
-unsafe function b2SolveContinuous(world: b2World, bodySimIndex: i32, taskContext: b2TaskContext, dt: f32): void {
+function b2SolveContinuous(world: b2World, bodySimIndex: i32, taskContext: b2TaskContext, dt: f32): void {
 	let awakeSet = world.solverSets[b2_awakeSet];
 	if (B2_ASSERT_ENABLED) B2_ASSERT(0 <= bodySimIndex && bodySimIndex < awakeSet.bodySims.length);
 	let fastBodySim = b2ArrayData(awakeSet.bodySims) + <usize>bodySimIndex * sizeof<b2BodySim>();
@@ -849,7 +849,7 @@ const b2_finalizeUnstable: i32 = 1;
 const b2_finalizeContinuous: i32 = 2;
 
 @noinline
-unsafe function b2FinalizeBody(world: b2World, stepContext: b2StepContext, taskContext: b2TaskContext, simIndex: i32): i32 {
+function b2FinalizeBody(world: b2World, stepContext: b2StepContext, taskContext: b2TaskContext, simIndex: i32): i32 {
 	let bodies = b2ArrayData(world.bodies);
 	let states = b2ArrayData(stepContext.states);
 	let sims = b2ArrayData(stepContext.sims);
@@ -1016,7 +1016,7 @@ unsafe function b2FinalizeBody(world: b2World, stepContext: b2StepContext, taskC
 	return result;
 }
 
-unsafe function b2FinalizeBodiesTask(startIndex: i32, endIndex: i32, workerIndex: i32, stepContext: b2StepContext): void {
+function b2FinalizeBodiesTask(startIndex: i32, endIndex: i32, workerIndex: i32, stepContext: b2StepContext): void {
 	let world = stepContext.world;
 
 	B2_ASSERT(endIndex <= world.bodyMoveEvents.length);
@@ -1143,7 +1143,7 @@ function b2InitColorStages(
 	return stageIndex;
 }
 
-unsafe function b2ExecuteBlock(stage: b2SolverStage, context: b2StepContext, block: b2SolverBlock, workerIndex: i32): void {
+function b2ExecuteBlock(stage: b2SolverStage, context: b2StepContext, block: b2SolverBlock, workerIndex: i32): void {
 	let stageType = stage.type;
 	let blockType = <b2SolverBlockType>block.blockType;
 
@@ -1215,7 +1215,7 @@ unsafe function b2ExecuteBlock(stage: b2SolverStage, context: b2StepContext, blo
 
 // Execute a stage, which is an array of solver blocks, each controlled with an atomic sync index.
 // Each worker starts at its home index and sweeps the ring, CAS-claiming any unclaimed blocks.
-unsafe function b2ExecuteStage(stage: b2SolverStage, context: b2StepContext, previousSyncIndex: i32, syncIndex: i32, workerIndex: i32): void {
+function b2ExecuteStage(stage: b2SolverStage, context: b2StepContext, previousSyncIndex: i32, syncIndex: i32, workerIndex: i32): void {
 	let completedCount = 0;
 	let blocks = stage.blocks;
 	let blockStart = stage.blockStart;
@@ -1252,7 +1252,7 @@ unsafe function b2ExecuteStage(stage: b2SolverStage, context: b2StepContext, pre
 }
 
 // Execute a stage on worker 0 (main thread).
-unsafe function b2ExecuteMainStage(stage: b2SolverStage, context: b2StepContext, syncBits: u32): void {
+function b2ExecuteMainStage(stage: b2SolverStage, context: b2StepContext, syncBits: u32): void {
 	let blockCount = stage.blockCount;
 	if (blockCount == 0) {
 		return;
@@ -1290,7 +1290,7 @@ unsafe function b2ExecuteMainStage(stage: b2SolverStage, context: b2StepContext,
 }
 
 // Parallel solver task
-unsafe function b2SolverTask(workerContext: b2WorkerContext): void {
+function b2SolverTask(workerContext: b2WorkerContext): void {
 	let workerIndex = workerContext.workerIndex;
 	let context = workerContext.context!;
 	let activeColorCount = context.activeColorCount;
@@ -1513,7 +1513,7 @@ unsafe function b2SolverTask(workerContext: b2WorkerContext): void {
 	}
 }
 
-unsafe function b2BulletBodyTask(startIndex: i32, endIndex: i32, workerIndex: i32, stepContext: b2StepContext): void {
+function b2BulletBodyTask(startIndex: i32, endIndex: i32, workerIndex: i32, stepContext: b2StepContext): void {
 	let taskContext = stepContext.world.taskContexts[workerIndex];
 
 	B2_ASSERT(startIndex <= endIndex);
@@ -1596,7 +1596,7 @@ function b2ReserveStages(a: StaticArray<b2SolverStage>, count: i32): StaticArray
 
 // Solve with graph coloring
 @noinline
-export unsafe function b2Solve(world: b2World, stepContext: b2StepContext): void {
+export function b2Solve(world: b2World, stepContext: b2StepContext): void {
 	let scratch = b2_solverScratch;
 	let simdShift = world.simdWidth == 8 ? 3 : 2;
 
