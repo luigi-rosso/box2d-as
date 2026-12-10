@@ -517,22 +517,22 @@ export function b2CreateBody(worldId: b2WorldId, def: b2BodyDef): b2BodyId {
 		B2_ASSERT(false);
 		return b2_nullBodyId;
 	}
-	if ((b2IsValidFloat(def.linearDamping) && def.linearDamping >= 0.0) == false) {
+	if (!(b2IsValidFloat(def.linearDamping) && def.linearDamping >= 0.0)) {
 		b2Log("invalid input: b2IsValidFloat( def->linearDamping ) && def->linearDamping >= 0.0f in b2CreateBody\n");
 		B2_ASSERT(false);
 		return b2_nullBodyId;
 	}
-	if ((b2IsValidFloat(def.angularDamping) && def.angularDamping >= 0.0) == false) {
+	if (!(b2IsValidFloat(def.angularDamping) && def.angularDamping >= 0.0)) {
 		b2Log("invalid input: b2IsValidFloat( def->angularDamping ) && def->angularDamping >= 0.0f in b2CreateBody\n");
 		B2_ASSERT(false);
 		return b2_nullBodyId;
 	}
-	if ((b2IsValidFloat(def.sleepThreshold) && def.sleepThreshold >= 0.0) == false) {
+	if (!(b2IsValidFloat(def.sleepThreshold) && def.sleepThreshold >= 0.0)) {
 		b2Log("invalid input: b2IsValidFloat( def->sleepThreshold ) && def->sleepThreshold >= 0.0f in b2CreateBody\n");
 		B2_ASSERT(false);
 		return b2_nullBodyId;
 	}
-	if ((b2IsValidFloat(def.safetyFactor) && def.safetyFactor >= 0.0) == false) {
+	if (!(b2IsValidFloat(def.safetyFactor) && def.safetyFactor >= 0.0)) {
 		b2Log("invalid input: b2IsValidFloat( def->safetyFactor ) && def->safetyFactor >= 0.0f in b2CreateBody\n");
 		B2_ASSERT(false);
 		return b2_nullBodyId;
@@ -1681,12 +1681,12 @@ export function b2Body_GetWorldCenter(bodyId: b2BodyId): b2Pos {
 }
 
 export function b2Body_SetMassData(bodyId: b2BodyId, massData: b2MassData): void {
-	if ((b2IsValidFloat(massData.mass) && massData.mass >= 0.0) == false) {
+	if (!(b2IsValidFloat(massData.mass) && massData.mass >= 0.0)) {
 		b2Log("invalid input: b2IsValidFloat( massData.mass ) && massData.mass >= 0.0f in b2Body_SetMassData\n");
 		B2_ASSERT(false);
 		return;
 	}
-	if ((b2IsValidFloat(massData.rotationalInertia) && massData.rotationalInertia >= 0.0) == false) {
+	if (!(b2IsValidFloat(massData.rotationalInertia) && massData.rotationalInertia >= 0.0)) {
 		b2Log(
 			"invalid input: b2IsValidFloat( massData.rotationalInertia ) && massData.rotationalInertia >= 0.0f in b2Body_SetMassData\n",
 		);
@@ -1778,7 +1778,7 @@ export function b2Body_UpdateMassFromShapes(bodyId: b2BodyId): void {
 }
 
 export function b2Body_SetLinearDamping(bodyId: b2BodyId, linearDamping: f32): void {
-	if ((b2IsValidFloat(linearDamping) && linearDamping >= 0.0) == false) {
+	if (!(b2IsValidFloat(linearDamping) && linearDamping >= 0.0)) {
 		b2Log("invalid input: b2IsValidFloat( linearDamping ) && linearDamping >= 0.0f in b2Body_SetLinearDamping\n");
 		B2_ASSERT(false);
 		return;
@@ -1800,7 +1800,7 @@ export function b2Body_GetLinearDamping(bodyId: b2BodyId): f32 {
 }
 
 export function b2Body_SetAngularDamping(bodyId: b2BodyId, angularDamping: f32): void {
-	if ((b2IsValidFloat(angularDamping) && angularDamping >= 0.0) == false) {
+	if (!(b2IsValidFloat(angularDamping) && angularDamping >= 0.0)) {
 		b2Log("invalid input: b2IsValidFloat( angularDamping ) && angularDamping >= 0.0f in b2Body_SetAngularDamping\n");
 		B2_ASSERT(false);
 		return;
@@ -1914,7 +1914,7 @@ export function b2Body_IsSleepingEnabled(bodyId: b2BodyId): bool {
 }
 
 export function b2Body_SetSleepThreshold(bodyId: b2BodyId, sleepThreshold: f32): void {
-	if ((b2IsValidFloat(sleepThreshold) && sleepThreshold >= 0.0) == false) {
+	if (!(b2IsValidFloat(sleepThreshold) && sleepThreshold >= 0.0)) {
 		b2Log("invalid input: b2IsValidFloat( sleepThreshold ) && sleepThreshold >= 0.0f in b2Body_SetSleepThreshold\n");
 		B2_ASSERT(false);
 		return;
@@ -1936,7 +1936,7 @@ export function b2Body_GetSleepThreshold(bodyId: b2BodyId): f32 {
 }
 
 export function b2Body_SetSafetyFactor(bodyId: b2BodyId, safetyFactor: f32): void {
-	if ((b2IsValidFloat(safetyFactor) && safetyFactor >= 0.0) == false) {
+	if (!(b2IsValidFloat(safetyFactor) && safetyFactor >= 0.0)) {
 		b2Log("invalid input: b2IsValidFloat( safetyFactor ) && safetyFactor >= 0.0f in b2Body_SetSafetyFactor\n");
 		B2_ASSERT(false);
 		return;

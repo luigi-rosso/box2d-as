@@ -146,7 +146,7 @@ export let b2_lengthUnitsPerMeter: f32 = 1.0;
 /// Box2D bases all length units on meters, but you may need different units for your game.
 /// @warning This must be modified before any calls to Box2D
 export function b2SetLengthUnitsPerMeter(lengthUnits: f32): void {
-	if ((b2IsValidFloat(lengthUnits) && lengthUnits > 0.0) == false) {
+	if (!(b2IsValidFloat(lengthUnits) && lengthUnits > 0.0)) {
 		b2Log("invalid input: b2IsValidFloat( lengthUnits ) && lengthUnits > 0.0f in b2SetLengthUnitsPerMeter\n");
 		B2_ASSERT(false);
 		return;

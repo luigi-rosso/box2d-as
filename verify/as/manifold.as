@@ -170,7 +170,7 @@ function grids(): void {
 		let boxA = b2MakeBox(0.5, 0.5);
 		let boxB = b2MakeRoundedBox(0.5, 0.25, (i & 1) != 0 ? 0.03125 : 0.0);
 		let xf: b2Transform;
-		xf.p = b2Vec2(0.0625 * <f32>(i % 8) - 0.25, 0.75 + 0.0078125 * <f32>(i / 8) - 0.03125);
+		xf.p = b2Vec2(0.0625 * <f32>(i % 8) - 0.25, 0.75 + 0.0078125 * <f32>(<i32>(i / 8)) - 0.03125);
 		xf.q = b2MakeRot(0.001953125 * <f32>((i % 5) - 2));
 		out("gbb", b2CollidePolygons(boxA, boxB, xf));
 	}

@@ -508,7 +508,7 @@ class b2ContinuousContext {
 const B2_CORE_FRACTION: f32 = 0.25;
 
 // This is called from b2DynamicTree_OverlapAABB for continuous collision
-function b2ContinuousQueryCallback(proxyId: i32, userData: u64, continuousContext: b2ContinuousContext): bool {
+function b2ContinuousQueryCallback(_proxyId: i32, userData: u64, continuousContext: b2ContinuousContext): bool {
 	let shapeId = <i32>userData;
 	let world = continuousContext.world!;
 	let fastShapeId = continuousContext.fastShapeId;

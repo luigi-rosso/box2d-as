@@ -803,7 +803,7 @@ function b2ValidateSubtree(tree: b2DynamicTree, nodeIndex: i32, leafCount: ref i
 	let c2 = tree.nodes[pair + 1];
 	B2_ASSERT(b2AABB_Contains(node.aabb, c1.aabb));
 	B2_ASSERT(b2AABB_Contains(node.aabb, c2.aabb));
-	B2_ASSERT(b2IsNodeMoved(node) == (b2IsNodeMoved(c1) || b2IsNodeMoved(c2)));
+	B2_ASSERT(b2IsNodeMoved(node) == (b2IsNodeMoved(c1) ? true : b2IsNodeMoved(c2)));
 
 	// A bad tree can stack overflow, but that is validation on its own.
 	let height1 = b2ValidateSubtree(tree, pair, leafCount);

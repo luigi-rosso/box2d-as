@@ -21,6 +21,8 @@ $RASC entry.as --path "$AS_STD" --lib "$AS_STD/assembly" --runtime stub -O -o ou
   arrays of structs.
 - `rasc check <file> --runtime stub --lib "$AS_STD/assembly"` reports
   diagnostics without output.
+- An import that leaves the entry's directory needs `--root <dir>`, as the
+  verify and bench scripts pass.
 - Never edit the compiler or std. When rasc refuses something it should
   accept, or miscompiles, write a minimal repro into your notes file under
   "rasc findings" and work around it.
@@ -80,6 +82,17 @@ An `f64` leaking into float math changes results, so the parity checks will
 find it, but avoid it up front. C float to int casts truncate; wasm traps on
 NaN or out of range, so where C could see such a value use the saturating
 helper from `lib/core.as`.
+
+Typing rules: rasc computes integer arithmetic exactly and wraps it only where
+it is stored or cast. One construct the rules do not compile sends the whole
+program back to the older typing with a `W3022` warning, so the port and its
+drivers build with none:
+
+- C's unsigned wrap is a cast where the value is read,
+  `<u32>(2 * set.count)`.
+- An integer quotient read by a float is cast, `<f32>(<i32>(i / 8))`.
+- The value of `&&` or `||` is never compared or passed. A check is
+  `!(a && b)` and an argument is `a ? b : false`.
 
 `sqrtf` is `Mathf.sqrt` (one instruction, exact). `floorf` is `Mathf.floor`.
 `fabsf` is `Mathf.abs`. `remainderf` is `Mathf.rem`. Box2D has its own
