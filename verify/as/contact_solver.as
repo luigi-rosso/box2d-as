@@ -55,8 +55,9 @@ let wideTotal = 0;
 let overflowCount = 0;
 
 function words(p: usize, byteCount: usize): void {
-	for (let i: usize = 0; i < byteCount / 4; ++i) {
-		vf32(load<f32>(p + 4 * i));
+	let count = <i32>(byteCount / 4);
+	for (let i = 0; i < count; ++i) {
+		vf32(load<f32>(p + <usize>(4 * i)));
 	}
 }
 

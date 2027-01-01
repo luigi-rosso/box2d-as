@@ -767,7 +767,7 @@ export function b2CreateDistanceJoint(worldId: b2WorldId, def: b2DistanceJointDe
 	B2_ASSERT(def.internalValue == B2_SECRET_COOKIE);
 	const fn = "b2CreateDistanceJoint";
 	if (!b2CheckJointInput(b2IsValidJointDef(def.base), "b2IsValidJointDef( &def->base )", fn)) return b2JointId();
-	if (!b2CheckJointInput(b2IsValidFloat(def.length) && def.length > 0.0, "b2IsValidFloat( def->length ) && def->length > 0.0f", fn)) return b2JointId();
+	if (!b2CheckJointInput(b2IsValidFloat(def.length) ? def.length > 0.0 : false, "b2IsValidFloat( def->length ) && def->length > 0.0f", fn)) return b2JointId();
 	if (!b2CheckJointInput(b2IsValidFloat(def.hertz), "b2IsValidFloat( def->hertz )", fn)) return b2JointId();
 	if (!b2CheckJointInput(b2IsValidFloat(def.dampingRatio), "b2IsValidFloat( def->dampingRatio )", fn)) return b2JointId();
 	if (!b2CheckJointInput(b2IsValidFloat(def.minLength), "b2IsValidFloat( def->minLength )", fn)) return b2JointId();
@@ -916,11 +916,11 @@ export function b2CreatePogoJoint(worldId: b2WorldId, def: b2PogoJointDef): b2Jo
 	const fn = "b2CreatePogoJoint";
 	if (!b2CheckJointInput(b2IsValidJointDef(def.base), "b2IsValidJointDef( &def->base )", fn)) return b2JointId();
 	if (!b2CheckJointInput(b2IsValidVec2(def.normal), "b2IsValidVec2( def->normal )", fn)) return b2JointId();
-	if (!b2CheckJointInput(b2IsValidFloat(def.restLength) && def.restLength >= 0.0, "b2IsValidFloat( def->restLength ) && def->restLength >= 0.0f", fn)) return b2JointId();
-	if (!b2CheckJointInput(b2IsValidFloat(def.hertz) && def.hertz >= 0.0, "b2IsValidFloat( def->hertz ) && def->hertz >= 0.0f", fn)) return b2JointId();
-	if (!b2CheckJointInput(b2IsValidFloat(def.dampingRatio) && def.dampingRatio >= 0.0, "b2IsValidFloat( def->dampingRatio ) && def->dampingRatio >= 0.0f", fn)) return b2JointId();
-	if (!b2CheckJointInput(b2IsValidFloat(def.maxTensionForce) && def.maxTensionForce >= 0.0, "b2IsValidFloat( def->maxTensionForce ) && def->maxTensionForce >= 0.0f", fn)) return b2JointId();
-	if (!b2CheckJointInput(b2IsValidFloat(def.maxCompressionForce) && def.maxCompressionForce >= 0.0, "b2IsValidFloat( def->maxCompressionForce ) && def->maxCompressionForce >= 0.0f", fn)) return b2JointId();
+	if (!b2CheckJointInput(b2IsValidFloat(def.restLength) ? def.restLength >= 0.0 : false, "b2IsValidFloat( def->restLength ) && def->restLength >= 0.0f", fn)) return b2JointId();
+	if (!b2CheckJointInput(b2IsValidFloat(def.hertz) ? def.hertz >= 0.0 : false, "b2IsValidFloat( def->hertz ) && def->hertz >= 0.0f", fn)) return b2JointId();
+	if (!b2CheckJointInput(b2IsValidFloat(def.dampingRatio) ? def.dampingRatio >= 0.0 : false, "b2IsValidFloat( def->dampingRatio ) && def->dampingRatio >= 0.0f", fn)) return b2JointId();
+	if (!b2CheckJointInput(b2IsValidFloat(def.maxTensionForce) ? def.maxTensionForce >= 0.0 : false, "b2IsValidFloat( def->maxTensionForce ) && def->maxTensionForce >= 0.0f", fn)) return b2JointId();
+	if (!b2CheckJointInput(b2IsValidFloat(def.maxCompressionForce) ? def.maxCompressionForce >= 0.0 : false, "b2IsValidFloat( def->maxCompressionForce ) && def->maxCompressionForce >= 0.0f", fn)) return b2JointId();
 	if (!b2CheckJointInput(b2IsValidFloat(def.impulse), "b2IsValidFloat( def->impulse )", fn)) return b2JointId();
 	if (!b2CheckJointInput(b2IsValidFloat(def.velocity), "b2IsValidFloat( def->velocity )", fn)) return b2JointId();
 
@@ -1696,8 +1696,8 @@ export function b2Joint_GetAngularSeparation(jointId: b2JointId): f32 {
 
 export function b2Joint_SetConstraintTuning(jointId: b2JointId, hertz: f32, dampingRatio: f32): void {
 	const fn = "b2Joint_SetConstraintTuning";
-	if (!b2CheckJointInput(b2IsValidFloat(hertz) && hertz >= 0.0, "b2IsValidFloat( hertz ) && hertz >= 0.0f", fn)) return;
-	if (!b2CheckJointInput(b2IsValidFloat(dampingRatio) && dampingRatio >= 0.0, "b2IsValidFloat( dampingRatio ) && dampingRatio >= 0.0f", fn)) return;
+	if (!b2CheckJointInput(b2IsValidFloat(hertz) ? hertz >= 0.0 : false, "b2IsValidFloat( hertz ) && hertz >= 0.0f", fn)) return;
+	if (!b2CheckJointInput(b2IsValidFloat(dampingRatio) ? dampingRatio >= 0.0 : false, "b2IsValidFloat( dampingRatio ) && dampingRatio >= 0.0f", fn)) return;
 
 	let world = b2GetWorld(jointId.world0);
 	let joint = b2GetJointFullId(world, jointId);
@@ -1721,7 +1721,7 @@ export function b2Joint_GetConstraintTuning(jointId: b2JointId, hertz: ref f32, 
 }
 
 export function b2Joint_SetForceThreshold(jointId: b2JointId, threshold: f32): void {
-	if (!b2CheckJointInput(b2IsValidFloat(threshold) && threshold >= 0.0, "b2IsValidFloat( threshold ) && threshold >= 0.0f", "b2Joint_SetForceThreshold")) {
+	if (!b2CheckJointInput(b2IsValidFloat(threshold) ? threshold >= 0.0 : false, "b2IsValidFloat( threshold ) && threshold >= 0.0f", "b2Joint_SetForceThreshold")) {
 		return;
 	}
 
@@ -1739,7 +1739,7 @@ export function b2Joint_GetForceThreshold(jointId: b2JointId): f32 {
 }
 
 export function b2Joint_SetTorqueThreshold(jointId: b2JointId, threshold: f32): void {
-	if (!b2CheckJointInput(b2IsValidFloat(threshold) && threshold >= 0.0, "b2IsValidFloat( threshold ) && threshold >= 0.0f", "b2Joint_SetTorqueThreshold")) {
+	if (!b2CheckJointInput(b2IsValidFloat(threshold) ? threshold >= 0.0 : false, "b2IsValidFloat( threshold ) && threshold >= 0.0f", "b2Joint_SetTorqueThreshold")) {
 		return;
 	}
 

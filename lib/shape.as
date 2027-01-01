@@ -461,7 +461,7 @@ function b2IsValidPolygon(polygon: ref b2Polygon): bool {
 
 function b2CreateShape(bodyId: b2BodyId, def: b2ShapeDef, geometry: ref b2ShapeGeometry, shapeType: b2ShapeType): b2ShapeId {
 	if (B2_ASSERT_ENABLED) B2_ASSERT(def.internalValue == B2_SECRET_COOKIE);
-	if ((b2IsValidFloat(def.density) && def.density >= 0.0) == false) {
+	if (!(b2IsValidFloat(def.density) && def.density >= 0.0)) {
 		b2Log("invalid input: b2IsValidFloat( def->density ) && def->density >= 0.0f in b2CreateShape\n");
 		B2_ASSERT(false);
 		return b2ShapeId();
@@ -675,7 +675,7 @@ export function b2CreateChain(bodyId: b2BodyId, def: b2ChainDef): b2ChainId {
 
 	let segmentCount = def.isLoop ? def.pointCount : def.pointCount - 1;
 
-	if ((def.materialCount == 1 || def.materialCount == segmentCount) == false) {
+	if (!(def.materialCount == 1 || def.materialCount == segmentCount)) {
 		b2Log("invalid input: def->materialCount == 1 || def->materialCount == segmentCount in b2CreateChain\n");
 		B2_ASSERT(false);
 		return b2ChainId();
@@ -1435,7 +1435,7 @@ export function b2Shape_CastRay(shapeId: b2ShapeId, origin: b2Pos, translation: 
 }
 
 export function b2Shape_SetDensity(shapeId: b2ShapeId, density: f32, updateBodyMass: bool): void {
-	if ((b2IsValidFloat(density) && density >= 0.0) == false) {
+	if (!(b2IsValidFloat(density) && density >= 0.0)) {
 		b2Log("invalid input: b2IsValidFloat( density ) && density >= 0.0f in b2Shape_SetDensity\n");
 		B2_ASSERT(false);
 		return;
@@ -1466,7 +1466,7 @@ export function b2Shape_GetDensity(shapeId: b2ShapeId): f32 {
 }
 
 export function b2Shape_SetFriction(shapeId: b2ShapeId, friction: f32): void {
-	if ((b2IsValidFloat(friction) && friction >= 0.0) == false) {
+	if (!(b2IsValidFloat(friction) && friction >= 0.0)) {
 		b2Log("invalid input: b2IsValidFloat( friction ) && friction >= 0.0f in b2Shape_SetFriction\n");
 		B2_ASSERT(false);
 		return;
@@ -1489,7 +1489,7 @@ export function b2Shape_GetFriction(shapeId: b2ShapeId): f32 {
 }
 
 export function b2Shape_SetRestitution(shapeId: b2ShapeId, restitution: f32): void {
-	if ((b2IsValidFloat(restitution) && restitution >= 0.0) == false) {
+	if (!(b2IsValidFloat(restitution) && restitution >= 0.0)) {
 		b2Log("invalid input: b2IsValidFloat( restitution ) && restitution >= 0.0f in b2Shape_SetRestitution\n");
 		B2_ASSERT(false);
 		return;
