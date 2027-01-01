@@ -372,6 +372,12 @@ function block(startIndex: i32, count: i32, colorIndex: i32): b2SolverBlock {
 	return b;
 }
 
+function storeWideJoints(ctx: b2StepContext): void {
+	if (ASC_FEATURE_SIMD) {
+		b2StoreRevoluteJointsWide(ctx.wideJoints, ctx.wideJointCount);
+	}
+}
+
 function stepJoints(warmStarting: bool): void {
 	let world = b2GetWorldFromId(worldId);
 	let states = world.solverSets[b2_awakeSet].bodyStates;
@@ -420,6 +426,7 @@ function stepJoints(warmStarting: bool): void {
 	b2PrepareJointsTask(block(0, half, 0), ctx);
 	b2PrepareJointsTask(block(half, total - half, 0), ctx);
 	b2PrepareJoints_Overflow(ctx);
+	storeWideJoints(ctx);
 	emitSims("p");
 
 	for (let sub = 0; sub < 4; ++sub) {
@@ -454,9 +461,7 @@ function stepJoints(warmStarting: bool): void {
 		}
 		b2SolveJoints_Overflow(ctx, false);
 		emitStates("r");
-		if (ASC_FEATURE_SIMD) {
-			b2StoreRevoluteJointsWide(ctx.wideJoints, ctx.wideJointCount);
-		}
+		storeWideJoints(ctx);
 		emitSims("j");
 	}
 

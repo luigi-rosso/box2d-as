@@ -3,13 +3,14 @@
 // Revolute joints four at a time, bit for bit the scalar kernels in lib/revolute_joint.as. T is v128,
 // generic only so a build without SIMD never compiles it.
 
-import { FLT_MAX } from "./core";
-import { b2BodyState, b2StateAddress, b2_dynamicFlag } from "./body";
-import { b2UnwindAngle } from "./math_functions";
-import { b2JointSim, b2JointSimAt, b2RevoluteJoint, b2RevoluteJointAt } from "./joint";
+import { B2_NULL_INDEX, FLT_MAX } from "./core";
+import { b2BodySim, b2BodyState, b2GetBodySimAddress, b2StateAddress, b2_dynamicFlag } from "./body";
+import { B2_PI, b2UnwindAngle } from "./math_functions";
+import { b2JointSim, b2JointSimAt, b2RevoluteJoint } from "./joint";
 import { b2_revoluteJoint } from "./types";
-import { b2AddL, b2ColumnsL, b2CrossL, b2DivL, b2DotL, b2FloatW, b2MulAddL, b2MulL, b2MulSubL, b2NegL, b2SetL, b2SubL, b2TransposeL } from "./simd";
+import { b2AddL, b2ColumnsL, b2CrossL, b2DivL, b2DotL, b2FloatW, b2MulAddL, b2MulL, b2MulSubL, b2NegL, b2SetL, b2SetLoadL, b2SubL, b2TransposeL } from "./simd";
 import { b2StepContext } from "./solver";
+import { b2_awakeSet } from "./solver_set";
 
 // Four consecutive joint sims of one color
 export struct b2RevoluteJointWide {
@@ -18,6 +19,9 @@ export struct b2RevoluteJointWide {
 	sims: usize = 0;
 	statesA: FixedArray<usize, 4>;
 	statesB: FixedArray<usize, 4>;
+	// The body sims, for the prepare
+	simsA: FixedArray<usize, 4>;
+	simsB: FixedArray<usize, 4>;
 	slots: FixedArray<b2FloatW, 47>;
 }
 
@@ -72,16 +76,21 @@ const SPRINGANGLE = SLOTS + 16 * 46;
 
 const SIM_SIZE = sizeof<b2JointSim>();
 const SIM_MASS = offsetof<b2JointSim>("invMassA");
+const SIM_FRAMEA = offsetof<b2JointSim>("localFrameA");
+const SIM_FRAMEB = offsetof<b2JointSim>("localFrameB");
+const SIM_TUNING = offsetof<b2JointSim>("constraintHertz");
 const SIM_SOFTNESS = offsetof<b2JointSim>("constraintSoftness");
 const REVOLUTE = offsetof<b2JointSim>("payload");
 const RJ_IMPULSES = REVOLUTE + offsetof<b2RevoluteJoint>("linearImpulse");
 const RJ_LIMITIMPULSES = REVOLUTE + offsetof<b2RevoluteJoint>("lowerImpulse");
 const RJ_TARGET = REVOLUTE + offsetof<b2RevoluteJoint>("targetAngle");
 const RJ_UPPERANGLE = REVOLUTE + offsetof<b2RevoluteJoint>("upperAngle");
-const RJ_FRAMEA = REVOLUTE + offsetof<b2RevoluteJoint>("frameA");
-const RJ_FRAMEB = REVOLUTE + offsetof<b2RevoluteJoint>("frameB");
-const RJ_DELTACENTER = REVOLUTE + offsetof<b2RevoluteJoint>("deltaCenter");
-const RJ_SPRINGSCALES = REVOLUTE + offsetof<b2RevoluteJoint>("springSoftness") + 4;
+const RJ_ENABLE = REVOLUTE + offsetof<b2RevoluteJoint>("enableSpring");
+
+const BODY_TRANSFORM = offsetof<b2BodySim>("transform");
+const BODY_CENTER = offsetof<b2BodySim>("center");
+const BODY_LOCALCENTER = offsetof<b2BodySim>("localCenter");
+const BODY_MASS = offsetof<b2BodySim>("invMass");
 
 const BS_VELOCITY = offsetof<b2BodyState>("linearVelocity");
 const BS_DELTA = offsetof<b2BodyState>("deltaPosition");
@@ -96,8 +105,17 @@ const BS_DELTA = offsetof<b2BodyState>("deltaPosition");
 	return b2TransposeL<v128>(v128.load(p), v128.load(p + SIM_SIZE), v128.load(p + 2 * SIM_SIZE), v128.load(p + 3 * SIM_SIZE));
 }
 
-// One 16 byte row of the four states listed at p, as lanes
-@inline function gatherStates<T>(p: usize, offset: usize): b2ColumnsL<T> {
+@inline function scatterSims<T>(sims: usize, offset: usize, x: T, y: T, z: T, w: T): void {
+	let rows = b2TransposeL<T>(x, y, z, w);
+	let p = sims + offset;
+	v128.store(p, rows.c0);
+	v128.store(p + SIM_SIZE, rows.c1);
+	v128.store(p + 2 * SIM_SIZE, rows.c2);
+	v128.store(p + 3 * SIM_SIZE, rows.c3);
+}
+
+// One 16 byte row at each of the four addresses listed at p, as lanes
+@inline function gatherAt<T>(p: usize, offset: usize): b2ColumnsL<T> {
 	return b2TransposeL<v128>(
 		v128.load(load<usize>(p) + offset),
 		v128.load(load<usize>(p + 4) + offset),
@@ -160,8 +178,8 @@ const BS_DELTA = offsetof<b2BodyState>("deltaPosition");
 }
 
 function updateGeometry(wide: usize): void {
-	let dA = gatherStates<v128>(wide + offsetof<b2RevoluteJointWide>("statesA"), BS_DELTA);
-	let dB = gatherStates<v128>(wide + offsetof<b2RevoluteJointWide>("statesB"), BS_DELTA);
+	let dA = gatherAt<v128>(wide + offsetof<b2RevoluteJointWide>("statesA"), BS_DELTA);
+	let dB = gatherAt<v128>(wide + offsetof<b2RevoluteJointWide>("statesB"), BS_DELTA);
 
 	// b2RotateVector
 	let frameAX = v128.load(wide + FRAMEA);
@@ -213,65 +231,128 @@ function updateGeometry(wide: usize): void {
 	}
 }
 
-// Takes the four sims at an address, which their scalar prepare has filled
-export function b2PrepareRevoluteJointsWide(wide: ref b2RevoluteJointWide, address: usize, sims: usize, context: b2StepContext): void {
-	wide.active = false;
+// b2MakeSoft
+@inline function makeSoft<T>(hertz: T, zeta: T, h: T): b2ColumnsL<T> {
+	let one = f32x4.splat(1.0);
+	let two = f32x4.splat(2.0);
+	let omega = b2MulL(f32x4.splat(2.0 * B2_PI), hertz);
+	let a1 = b2MulAddL(b2MulL(two, zeta), h, omega);
+	let a2 = b2MulL(b2MulL(h, omega), a1);
+	let a3 = b2DivL(one, b2AddL(one, a2));
+	let on = f32x4.ne(hertz, f32x4.splat(0.0));
+	let soft: b2ColumnsL<T>;
+	soft.c0 = v128.and(b2DivL(omega, a1), on);
+	soft.c1 = v128.and(b2MulL(a2, a3), on);
+	soft.c2 = v128.and(a3, on);
+	soft.c3 = on;
+	return soft;
+}
+
+// The frame at an address relative to its bodies' centers, in world rotation
+@inline function prepareFrame<T>(frame: usize, bodies: usize, local: b2ColumnsL<T>): void {
+	let pose = gatherAt<T>(bodies, BODY_TRANSFORM);
+	let center = gatherAt<T>(bodies, BODY_LOCALCENTER);
+	let c = pose.c2;
+	let s = pose.c3;
+	let x = b2SubL(local.c0, center.c0);
+	let y = b2SubL(local.c1, center.c1);
+	v128.store(frame, b2CrossL(c, s, y, x));
+	v128.store(frame + 16, b2DotL(s, c, x, y));
+	v128.store(frame + 32, b2CrossL(c, s, local.c3, local.c2));
+	v128.store(frame + 48, b2DotL(s, c, local.c2, local.c3));
+}
+
+// Lists the body sim and state of each joint, or answers false to leave the joints to the scalar kernels
+function findBodies(wide: ref b2RevoluteJointWide, sims: usize, context: b2StepContext): bool {
+	let world = context.world;
 	for (let i = 0; i < 4; ++i) {
-		let sim = sims + <usize>i * SIM_SIZE;
-		let baseView = b2JointSimAt(sim);
+		let baseView = b2JointSimAt(sims + <usize>i * SIM_SIZE);
 		ref base = unchecked(baseView[0]);
 		// The scalar solve checks the thresholds
 		if (base.type != b2_revoluteJoint || base.forceThreshold < FLT_MAX || base.torqueThreshold < FLT_MAX) {
-			return;
+			return false;
 		}
-		let jointView = b2RevoluteJointAt(sim);
-		ref joint = unchecked(jointView[0]);
-		wide.statesA[i] = b2StateAddress(context.states, joint.indexA);
-		wide.statesB[i] = b2StateAddress(context.states, joint.indexB);
+		let idA = base.bodyIdA;
+		let idB = base.bodyIdB;
+		wide.simsA[i] = b2GetBodySimAddress(world, idA);
+		wide.simsB[i] = b2GetBodySimAddress(world, idB);
+		wide.statesA[i] = b2StateAddress(context.states, world.bodies[idA].setIndex == b2_awakeSet ? world.bodies[idA].localIndex : B2_NULL_INDEX);
+		wide.statesB[i] = b2StateAddress(context.states, world.bodies[idB].setIndex == b2_awakeSet ? world.bodies[idB].localIndex : B2_NULL_INDEX);
 	}
-	wide.active = true;
+	return true;
+}
+
+// b2PrepareJoint for the four sims at an address. Answers false when the scalar kernels have to solve them.
+export function b2PrepareRevoluteJointsWide(wide: ref b2RevoluteJointWide, address: usize, sims: usize, context: b2StepContext): bool {
+	wide.active = findBodies(wide, sims, context);
+	if (wide.active == false) {
+		return false;
+	}
 	wide.sims = sims;
+	let simsA = address + offsetof<b2RevoluteJointWide>("simsA");
+	let simsB = address + offsetof<b2RevoluteJointWide>("simsB");
 
-	let mass = gatherSims<v128>(sims, SIM_MASS);
-	storeColumns(address + INVMASSA, mass);
-	storeColumns(address + FRAMEA, gatherSims<v128>(sims, RJ_FRAMEA));
-	storeColumns(address + FRAMEB, gatherSims<v128>(sims, RJ_FRAMEB));
+	let massA = gatherAt<v128>(simsA, BODY_MASS);
+	let massB = gatherAt<v128>(simsB, BODY_MASS);
+	let k = b2AddL(massA.c1, massB.c1);
+	v128.store(address + INVMASSA, massA.c0);
+	v128.store(address + INVMASSB, massB.c0);
+	v128.store(address + INVIA, massA.c1);
+	v128.store(address + INVIB, massB.c1);
+	v128.store(address + AXIALMASS, v128.and(b2DivL(f32x4.splat(1.0), k), f32x4.gt(k, f32x4.splat(0.0))));
+	scatterSims<v128>(sims, SIM_MASS, massA.c0, massB.c0, massA.c1, massB.c1);
 
-	let soft = gatherSims<v128>(sims, SIM_SOFTNESS);
+	prepareFrame(address + FRAMEA, simsA, gatherSims<v128>(sims, SIM_FRAMEA));
+	prepareFrame(address + FRAMEB, simsB, gatherSims<v128>(sims, SIM_FRAMEB));
+	let centerA = gatherAt<v128>(simsA, BODY_CENTER);
+	let centerB = gatherAt<v128>(simsB, BODY_CENTER);
+	v128.store(address + DELTACENTERX, b2SubL(centerB.c0, centerA.c0));
+	v128.store(address + DELTACENTERY, b2SubL(centerB.c1, centerA.c1));
+
+	// Clamp joint hertz based on the time step to reduce jitter.
+	let h = f32x4.splat(context.h);
+	let tuning = gatherSims<v128>(sims, SIM_TUNING);
+	let maxHertz = f32x4.splat(0.25 * context.inv_h);
+	let soft = makeSoft(select(f32x4.lt(tuning.c0, maxHertz), tuning.c0, maxHertz), tuning.c1, h);
 	v128.store(address + BIASRATE, soft.c0);
 	v128.store(address + MASSSCALE, soft.c1);
 	v128.store(address + IMPULSESCALE, soft.c2);
+	scatterSims<v128>(sims, SIM_SOFTNESS, soft.c0, soft.c1, soft.c2, gatherSims<v128>(sims, SIM_SOFTNESS).c3);
 
-	storeColumns(address + LINEARIMPULSEX, gatherSims<v128>(sims, RJ_IMPULSES));
+	// The last two lanes are the spring's hertz and damping ratio
 	let limits = gatherSims<v128>(sims, RJ_LIMITIMPULSES);
-	v128.store(address + LOWERIMPULSE, limits.c0);
-	v128.store(address + UPPERIMPULSE, limits.c1);
-
-	let center = gatherSims<v128>(sims, RJ_DELTACENTER);
-	v128.store(address + DELTACENTERX, center.c0);
-	v128.store(address + DELTACENTERY, center.c1);
-	v128.store(address + AXIALMASS, center.c2);
-	v128.store(address + SPRINGBIASRATE, center.c3);
-
-	let scales = gatherSims<v128>(sims, RJ_SPRINGSCALES);
-	v128.store(address + SPRINGMASSSCALE, scales.c0);
-	v128.store(address + SPRINGIMPULSESCALE, scales.c1);
+	if (context.enableWarmStarting) {
+		storeColumns(address + LINEARIMPULSEX, gatherSims<v128>(sims, RJ_IMPULSES));
+		v128.store(address + LOWERIMPULSE, limits.c0);
+		v128.store(address + UPPERIMPULSE, limits.c1);
+	} else {
+		memory.fill(address + LINEARIMPULSEX, 0, UPPERIMPULSE + 16 - LINEARIMPULSEX);
+	}
 
 	let target = gatherSims<v128>(sims, RJ_TARGET);
 	v128.store(address + TARGETANGLE, target.c0);
-	v128.store(address + MAXMOTORIMPULSE, b2MulL(f32x4.splat(context.h), target.c1));
+	v128.store(address + MAXMOTORIMPULSE, b2MulL(h, target.c1));
 	v128.store(address + MOTORSPEED, target.c2);
 	v128.store(address + LOWERANGLE, target.c3);
 	v128.store(address + UPPERANGLE, gatherSims<v128>(sims, RJ_UPPERANGLE).c0);
 
-	// The three bools are the bytes after the scales
-	let turns = f32x4.ne(b2AddL(mass.c2, mass.c3), f32x4.splat(0.0));
+	// The three bools are the bytes from here
+	let enable = b2SetLoadL<v128>(sims + RJ_ENABLE, sims + SIM_SIZE + RJ_ENABLE, sims + 2 * SIM_SIZE + RJ_ENABLE, sims + 3 * SIM_SIZE + RJ_ENABLE);
+	let turns = f32x4.ne(k, f32x4.splat(0.0));
 	let none = i32x4.splat(0);
-	v128.store(address + SPRING, v128.and(turns, i32x4.ne(v128.and(scales.c2, i32x4.splat(0xff)), none)));
-	v128.store(address + MOTOR, v128.and(turns, i32x4.ne(v128.and(scales.c2, i32x4.splat(0xff00)), none)));
-	v128.store(address + LIMIT, v128.and(turns, i32x4.ne(v128.and(scales.c2, i32x4.splat(0xff0000)), none)));
+	let spring = v128.and(turns, i32x4.ne(v128.and(enable, i32x4.splat(0xff)), none));
+	v128.store(address + SPRING, spring);
+	v128.store(address + MOTOR, v128.and(turns, i32x4.ne(v128.and(enable, i32x4.splat(0xff00)), none)));
+	v128.store(address + LIMIT, v128.and(turns, i32x4.ne(v128.and(enable, i32x4.splat(0xff0000)), none)));
+	if (v128.any_true(spring)) {
+		let springSoft = makeSoft(limits.c2, limits.c3, h);
+		v128.store(address + SPRINGBIASRATE, springSoft.c0);
+		v128.store(address + SPRINGMASSSCALE, springSoft.c1);
+		v128.store(address + SPRINGIMPULSESCALE, springSoft.c2);
+	}
 
 	updateGeometry(address);
+	return true;
 }
 
 // Applies an impulse, with the turning impulse besides what it has at the anchors
@@ -308,8 +389,8 @@ export function b2WarmStartRevoluteJointsWide(wide: usize): void {
 	axialImpulse = b2SubL(b2AddL(axialImpulse, v128.load(wide + LOWERIMPULSE)), v128.load(wide + UPPERIMPULSE));
 	applyImpulse(
 		wide,
-		gatherStates<v128>(wide + offsetof<b2RevoluteJointWide>("statesA"), BS_VELOCITY),
-		gatherStates<v128>(wide + offsetof<b2RevoluteJointWide>("statesB"), BS_VELOCITY),
+		gatherAt<v128>(wide + offsetof<b2RevoluteJointWide>("statesA"), BS_VELOCITY),
+		gatherAt<v128>(wide + offsetof<b2RevoluteJointWide>("statesB"), BS_VELOCITY),
 		v128.load(wide + LINEARIMPULSEX),
 		v128.load(wide + LINEARIMPULSEY),
 		axialImpulse
@@ -345,8 +426,8 @@ export function b2SolveRevoluteJointsWide(wide: usize, invH: f32, useBias: bool)
 		updateGeometry(wide);
 	}
 
-	let a = gatherStates<v128>(wide + offsetof<b2RevoluteJointWide>("statesA"), BS_VELOCITY);
-	let b = gatherStates<v128>(wide + offsetof<b2RevoluteJointWide>("statesB"), BS_VELOCITY);
+	let a = gatherAt<v128>(wide + offsetof<b2RevoluteJointWide>("statesA"), BS_VELOCITY);
+	let b = gatherAt<v128>(wide + offsetof<b2RevoluteJointWide>("statesB"), BS_VELOCITY);
 	let invIA = v128.load(wide + INVIA);
 	let invIB = v128.load(wide + INVIB);
 	let axialMass = v128.load(wide + AXIALMASS);
@@ -442,17 +523,14 @@ export function b2StoreRevoluteJointsWide(joints: StaticArray<b2RevoluteJointWid
 			continue;
 		}
 		let wide = changetype<usize>(joints) + <usize>i * sizeof<b2RevoluteJointWide>();
-		let rows = b2TransposeL<v128>(
+		scatterSims<v128>(
+			joints[i].sims,
+			RJ_IMPULSES,
 			v128.load(wide + LINEARIMPULSEX),
 			v128.load(wide + LINEARIMPULSEY),
 			v128.load(wide + SPRINGIMPULSE),
 			v128.load(wide + MOTORIMPULSE)
 		);
-		let p = joints[i].sims + RJ_IMPULSES;
-		v128.store(p, rows.c0);
-		v128.store(p + SIM_SIZE, rows.c1);
-		v128.store(p + 2 * SIM_SIZE, rows.c2);
-		v128.store(p + 3 * SIM_SIZE, rows.c3);
 
 		let lower = wide + LOWERIMPULSE;
 		let upper = wide + UPPERIMPULSE;

@@ -1949,16 +1949,16 @@ export function b2PrepareJointsTask(block: b2SolverBlock, context: b2StepContext
 		// Loop over color
 		for (; index < colorEndIndex; ++index) {
 			let i = index - colorStart;
+			if (ASC_FEATURE_SIMD && (i & 3) == 0) {
+				let wide = index >> 2;
+				context.wideJoints[wide].active = false;
+				if (i + 4 <= jointCount && b2PrepareRevoluteJointsWide(context.wideJoints[wide], b2WideJointAddress(context, wide), b2JointSimAddress(joints, i), context)) {
+					index += 3;
+					continue;
+				}
+			}
 			if (i < jointCount) {
 				b2PrepareJoint(b2JointSimAddress(joints, i), context);
-			}
-			if (ASC_FEATURE_SIMD && (i & 3) == 3) {
-				let wide = index >> 2;
-				if (i < jointCount) {
-					b2PrepareRevoluteJointsWide(context.wideJoints[wide], b2WideJointAddress(context, wide), b2JointSimAddress(joints, i - 3), context);
-				} else {
-					context.wideJoints[wide].active = false;
-				}
 			}
 		}
 
