@@ -1,5 +1,5 @@
 // Mirror of verify/cref/joints.c.
-import { vbool, vend, vf32, vi32, vrandf, vseed, vtag } from "./common";
+import { vbool, vend, vf32, vi32, vrandint, vrandf, vseed, vtag } from "./common";
 import { b2IntegrateRotation, b2MakeRot, b2MulAdd, b2Normalize, b2Transform, b2Vec2 } from "../../lib/math_functions";
 import { b2BodyId, b2JointId, b2WorldId } from "../../lib/id";
 import {
@@ -22,6 +22,7 @@ import {
 	b2_pogoJoint,
 	b2_prismaticJoint,
 	b2_revoluteJoint,
+	b2_kinematicBody,
 	b2_staticBody,
 	b2_weldJoint,
 	b2_wheelJoint,
@@ -58,6 +59,7 @@ import {
 	b2WarmStartJointsTask,
 	b2WarmStartJoints_Overflow,
 } from "../../lib/joint";
+import { b2RevoluteJointWide, b2StoreRevoluteJointsWide } from "../../lib/joint_wide";
 import { b2DistanceJoint_EnableLimit, b2DistanceJoint_EnableMotor, b2DistanceJoint_EnableSpring, b2DistanceJoint_GetCurrentLength, b2DistanceJoint_GetCurrentMotorForce, b2DistanceJoint_GetLowerLimit, b2DistanceJoint_GetMaxMotorForce, b2DistanceJoint_GetRestLength, b2DistanceJoint_GetSpringDampingRatio, b2DistanceJoint_GetSpringForce, b2DistanceJoint_GetSpringForceRange, b2DistanceJoint_GetSpringHertz, b2DistanceJoint_GetTargetMotorSpeed, b2DistanceJoint_GetUpperLimit, b2DistanceJoint_IsLimitEnabled, b2DistanceJoint_IsMotorEnabled, b2DistanceJoint_IsSpringEnabled, b2DistanceJoint_SetLimits, b2DistanceJoint_SetMaxMotorForce, b2DistanceJoint_SetRestLength, b2DistanceJoint_SetSpringDampingRatio, b2DistanceJoint_SetSpringForceRange, b2DistanceJoint_SetSpringHertz, b2DistanceJoint_SetTargetMotorSpeed } from "../../lib/distance_joint";
 import { b2Joint_GetAngularSeparation, b2Joint_GetBodyA, b2Joint_GetBodyB, b2Joint_GetCollideConnected, b2Joint_GetConstraintForce, b2Joint_GetConstraintTorque, b2Joint_GetConstraintTuning, b2Joint_GetForceThreshold, b2Joint_GetLinearSeparation, b2Joint_GetLocalFrameA, b2Joint_GetLocalFrameB, b2Joint_GetTorqueThreshold, b2Joint_GetType, b2Joint_GetUserData, b2Joint_SetCollideConnected, b2Joint_SetConstraintTuning, b2Joint_SetForceThreshold, b2Joint_SetLocalFrameA, b2Joint_SetLocalFrameB, b2Joint_SetTorqueThreshold, b2Joint_SetUserData } from "../../lib/joint";
 import { b2MotorJoint_GetAngularDampingRatio, b2MotorJoint_GetAngularHertz, b2MotorJoint_GetAngularVelocity, b2MotorJoint_GetLinearDampingRatio, b2MotorJoint_GetLinearHertz, b2MotorJoint_GetLinearVelocity, b2MotorJoint_GetMaxSpringForce, b2MotorJoint_GetMaxSpringTorque, b2MotorJoint_GetMaxVelocityForce, b2MotorJoint_GetMaxVelocityTorque, b2MotorJoint_SetAngularDampingRatio, b2MotorJoint_SetAngularHertz, b2MotorJoint_SetAngularVelocity, b2MotorJoint_SetLinearDampingRatio, b2MotorJoint_SetLinearHertz, b2MotorJoint_SetLinearVelocity, b2MotorJoint_SetMaxSpringForce, b2MotorJoint_SetMaxSpringTorque, b2MotorJoint_SetMaxVelocityForce, b2MotorJoint_SetMaxVelocityTorque } from "../../lib/motor_joint";
@@ -70,9 +72,13 @@ import { b2WheelJoint_EnableLimit, b2WheelJoint_EnableMotor, b2WheelJoint_Enable
 
 export { frameBoundary } from "./common";
 
+// Enough revolute joints that the colors fill wide joints
+const CROWD_BODIES = 96;
+const CROWD_JOINTS = 120;
+
 let worldId = b2WorldId();
 const bodies = new StaticArray<b2BodyId>(9);
-const joints = new StaticArray<b2JointId>(16);
+const joints = new StaticArray<b2JointId>(CROWD_JOINTS);
 let jointCount = 0;
 
 function vvec(v: b2Vec2): void {
@@ -294,6 +300,10 @@ function build(): void {
 		addJoint(b2CreateFilterJoint(worldId, f));
 	}
 
+	randomVelocities();
+}
+
+function randomVelocities(): void {
 	let world = b2GetWorldFromId(worldId);
 	let states = world.solverSets[b2_awakeSet].bodyStates;
 	vseed(7);
@@ -306,12 +316,66 @@ function build(): void {
 	}
 }
 
+function buildCrowd(): void {
+	let wd = b2DefaultWorldDef();
+	worldId = b2CreateWorld(wd);
+	jointCount = 0;
+
+	vseed(11);
+	let crowd = new StaticArray<b2BodyId>(CROWD_BODIES);
+	let sd = b2DefaultShapeDef();
+	let box = b2MakeBox(0.4, 0.2);
+	for (let i = 0; i < CROWD_BODIES; ++i) {
+		let bd = b2DefaultBodyDef();
+		bd.type = i == 0 ? b2_staticBody : i == 1 ? b2_kinematicBody : b2_dynamicBody;
+		bd.position.x = vrandf(-20.0, 20.0);
+		bd.position.y = vrandf(-20.0, 20.0);
+		bd.rotation = b2MakeRot(vrandf(-3.0, 3.0));
+		bd.motionLocks.angularZ = vrandint(0, 5) == 0;
+		crowd[i] = b2CreateBody(worldId, bd);
+		b2CreatePolygonShape(crowd[i], sd, box);
+	}
+
+	for (let i = 0; i < CROWD_JOINTS; ++i) {
+		let r = b2DefaultRevoluteJointDef();
+		r.base.bodyIdA = crowd[vrandint(0, CROWD_BODIES / 2)];
+		r.base.bodyIdB = crowd[vrandint(CROWD_BODIES / 2, CROWD_BODIES)];
+		r.base.localFrameA.p.x = vrandf(-0.5, 0.5);
+		r.base.localFrameA.p.y = vrandf(-0.5, 0.5);
+		r.base.localFrameA.q = b2MakeRot(vrandf(-3.0, 3.0));
+		r.base.localFrameB.p.x = vrandf(-0.5, 0.5);
+		r.base.localFrameB.p.y = vrandf(-0.5, 0.5);
+		r.base.localFrameB.q = b2MakeRot(vrandf(-3.0, 3.0));
+		r.targetAngle = vrandf(-3.0, 3.0);
+		r.enableSpring = vrandint(0, 2) == 0;
+		r.hertz = vrandf(0.5, 5.0);
+		r.dampingRatio = vrandf(0.0, 2.0);
+		r.enableLimit = vrandint(0, 2) == 0;
+		r.lowerAngle = vrandf(-3.0, 0.0);
+		r.upperAngle = vrandf(0.0, 3.0);
+		r.enableMotor = vrandint(0, 2) == 0;
+		r.maxMotorTorque = vrandf(0.0, 5.0);
+		r.motorSpeed = vrandf(-3.0, 3.0);
+		if (vrandint(0, 30) == 0) {
+			r.base.forceThreshold = 0.0;
+		}
+		addJoint(b2CreateRevoluteJoint(worldId, r));
+	}
+	randomVelocities();
+}
+
 function block(startIndex: i32, count: i32, colorIndex: i32): b2SolverBlock {
 	let b = b2SolverBlock();
 	b.startIndex = startIndex;
 	b.count = <u16>count;
 	b.colorIndex = <u8>colorIndex;
 	return b;
+}
+
+function storeWideJoints(ctx: b2StepContext): void {
+	if (ASC_FEATURE_SIMD) {
+		b2StoreRevoluteJointsWide(ctx.wideJoints, ctx.wideJointCount);
+	}
 }
 
 function stepJoints(warmStarting: bool): void {
@@ -341,7 +405,8 @@ function stepJoints(warmStarting: bool): void {
 		span.count = sims.length;
 		span.joints = sims;
 		spans[spanCount] = span;
-		total += sims.length;
+		world.constraintGraph.colors[c].wideJointStart = total >> 2;
+		total += (sims.length + 3) & ~3;
 		spanCount += 1;
 	}
 	let sentinel = new b2JointPrepareSpan();
@@ -351,14 +416,17 @@ function stepJoints(warmStarting: bool): void {
 	spans[spanCount] = sentinel;
 	ctx.jointPrepareSpans = spans;
 	ctx.jointCount = total;
+	ctx.wideJointCount = total >> 2;
+	ctx.wideJoints = new StaticArray<b2RevoluteJointWide>(ctx.wideJointCount);
 
 	let bits = world.taskContexts[0].jointStateBitSet;
 	b2SetBitCountAndClear(bits, <u32>world.joints.length);
 
-	let half = total / 2;
+	let half = (total >> 3) << 2;
 	b2PrepareJointsTask(block(0, half, 0), ctx);
 	b2PrepareJointsTask(block(half, total - half, 0), ctx);
 	b2PrepareJoints_Overflow(ctx);
+	storeWideJoints(ctx);
 	emitSims("p");
 
 	for (let sub = 0; sub < 4; ++sub) {
@@ -393,6 +461,7 @@ function stepJoints(warmStarting: bool): void {
 		}
 		b2SolveJoints_Overflow(ctx, false);
 		emitStates("r");
+		storeWideJoints(ctx);
 		emitSims("j");
 	}
 
@@ -631,4 +700,11 @@ export function run(): void {
 	vi32(world.joints.length);
 	vi32(b2GetIdCount(world.jointIdPool));
 	vend();
+
+	buildCrowd();
+	stepJoints(true);
+	emitApi();
+	stepJoints(true);
+	stepJoints(false);
+	emitApi();
 }

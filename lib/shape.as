@@ -4,8 +4,11 @@
 
 import { B2_ASSERT, B2_ASSERT_ENABLED, B2_NULL_INDEX, B2_SECRET_COOKIE, b2GetLengthUnitsPerMeter, b2Log } from "./core";
 import { B2_AABB_MARGIN_FRACTION, B2_HUGE, B2_LINEAR_SLOP, B2_MAX_AABB_MARGIN, B2_SPECULATIVE_DISTANCE } from "./constants";
+import { b2AddL, b2MaxL, b2MinL, b2MulL, b2SetL } from "./simd";
 import {
 	B2_PI,
+	b2RoundDownFloat,
+	b2RoundUpFloat,
 	b2AABB,
 	b2AbsFloat,
 	b2Add,
@@ -461,7 +464,7 @@ function b2IsValidPolygon(polygon: ref b2Polygon): bool {
 
 function b2CreateShape(bodyId: b2BodyId, def: b2ShapeDef, geometry: ref b2ShapeGeometry, shapeType: b2ShapeType): b2ShapeId {
 	if (B2_ASSERT_ENABLED) B2_ASSERT(def.internalValue == B2_SECRET_COOKIE);
-	if ((b2IsValidFloat(def.density) && def.density >= 0.0) == false) {
+	if (!(b2IsValidFloat(def.density) && def.density >= 0.0)) {
 		b2Log("invalid input: b2IsValidFloat( def->density ) && def->density >= 0.0f in b2CreateShape\n");
 		B2_ASSERT(false);
 		return b2ShapeId();
@@ -675,7 +678,7 @@ export function b2CreateChain(bodyId: b2BodyId, def: b2ChainDef): b2ChainId {
 
 	let segmentCount = def.isLoop ? def.pointCount : def.pointCount - 1;
 
-	if ((def.materialCount == 1 || def.materialCount == segmentCount) == false) {
+	if (!(def.materialCount == 1 || def.materialCount == segmentCount)) {
 		b2Log("invalid input: def->materialCount == 1 || def->materialCount == segmentCount in b2CreateChain\n");
 		B2_ASSERT(false);
 		return b2ChainId();
@@ -952,6 +955,57 @@ export function b2ComputeShapeAABB(world: b2World, shapeId: i32, xf: b2WorldTran
 			return b2AABB();
 		}
 	}
+}
+
+const S_CAPSULE = offsetof<b2Shape>("capsule");
+const S_POLYGON = offsetof<b2Shape>("polygon");
+
+// b2TransformWorldPoint of two points
+@inline function b2TransformTwo<T>(v: T, c: T, s: T, p: T): T {
+	return b2AddL(p, b2AddL(b2MulL(c, v), b2MulL(s, v128.shuffle<f32>(v, v, 1, 0, 3, 2))));
+}
+
+// The fat AABB of two or more points with a radius, two points at a time. extra is above zero, so the sign of a
+// zero coordinate does not show.
+@inline function b2ComputeFatPointsAABB(points: usize, count: i32, radius: f32, xf: b2WorldTransform, extra: f32): b2AABB {
+	let c = f32x4.splat(xf.q.c);
+	let s = b2SetL<v128>(-xf.q.s, xf.q.s, -xf.q.s, xf.q.s);
+	let p = b2SetL<v128>(xf.p.x, xf.p.y, xf.p.x, xf.p.y);
+
+	let w = b2TransformTwo(v128.load(points), c, s, p);
+	let lower = w;
+	let upper = w;
+	for (let i = 2; i < count; i += 2) {
+		// An odd count reads its second to last point twice
+		w = b2TransformTwo(v128.load(points + <usize>b2MinInt(i, count - 2) * sizeof<b2Vec2>()), c, s, p);
+		lower = b2MinL(w, lower);
+		upper = b2MaxL(w, upper);
+	}
+	lower = b2MinL(v128.shuffle<f32>(lower, lower, 2, 3, 2, 3), lower);
+	upper = b2MaxL(v128.shuffle<f32>(upper, upper, 2, 3, 2, 3), upper);
+
+	let r = <f64>radius + <f64>extra;
+	return b2AABB(
+		b2Vec2(b2RoundDownFloat(<f64>f32x4.extract_lane(lower, 0) - r), b2RoundDownFloat(<f64>f32x4.extract_lane(lower, 1) - r)),
+		b2Vec2(b2RoundUpFloat(<f64>f32x4.extract_lane(upper, 0) + r), b2RoundUpFloat(<f64>f32x4.extract_lane(upper, 1) + r)),
+	);
+}
+
+// b2ComputeFatShapeAABB of the shape at an address, for an extra above zero
+@inline export function b2ComputeFatShapeAABBAt(world: b2World, shapeId: i32, shape: usize, xf: b2WorldTransform, extra: f32): b2AABB {
+	if (ASC_FEATURE_SIMD) {
+		let type = load<b2ShapeType>(shape + offsetof<b2Shape>("type"));
+		if (type == b2_polygonShape) {
+			let polygon = shape + S_POLYGON;
+			let count = load<i32>(polygon + offsetof<b2Polygon>("count"));
+			return b2ComputeFatPointsAABB(polygon, count, load<f32>(polygon + offsetof<b2Polygon>("radius")), xf, extra);
+		}
+		if (type == b2_capsuleShape) {
+			let capsule = shape + S_CAPSULE;
+			return b2ComputeFatPointsAABB(capsule, 2, load<f32>(capsule + offsetof<b2Capsule>("radius")), xf, extra);
+		}
+	}
+	return b2ComputeFatShapeAABB(world, shapeId, xf, extra);
 }
 
 // geometry.c in C, which reads b2Shape.
@@ -1435,7 +1489,7 @@ export function b2Shape_CastRay(shapeId: b2ShapeId, origin: b2Pos, translation: 
 }
 
 export function b2Shape_SetDensity(shapeId: b2ShapeId, density: f32, updateBodyMass: bool): void {
-	if ((b2IsValidFloat(density) && density >= 0.0) == false) {
+	if (!(b2IsValidFloat(density) && density >= 0.0)) {
 		b2Log("invalid input: b2IsValidFloat( density ) && density >= 0.0f in b2Shape_SetDensity\n");
 		B2_ASSERT(false);
 		return;
@@ -1466,7 +1520,7 @@ export function b2Shape_GetDensity(shapeId: b2ShapeId): f32 {
 }
 
 export function b2Shape_SetFriction(shapeId: b2ShapeId, friction: f32): void {
-	if ((b2IsValidFloat(friction) && friction >= 0.0) == false) {
+	if (!(b2IsValidFloat(friction) && friction >= 0.0)) {
 		b2Log("invalid input: b2IsValidFloat( friction ) && friction >= 0.0f in b2Shape_SetFriction\n");
 		B2_ASSERT(false);
 		return;
@@ -1489,7 +1543,7 @@ export function b2Shape_GetFriction(shapeId: b2ShapeId): f32 {
 }
 
 export function b2Shape_SetRestitution(shapeId: b2ShapeId, restitution: f32): void {
-	if ((b2IsValidFloat(restitution) && restitution >= 0.0) == false) {
+	if (!(b2IsValidFloat(restitution) && restitution >= 0.0)) {
 		b2Log("invalid input: b2IsValidFloat( restitution ) && restitution >= 0.0f in b2Shape_SetRestitution\n");
 		B2_ASSERT(false);
 		return;

@@ -90,6 +90,7 @@ import {
 	b2WarmStartJointsTask,
 	b2WarmStartJoints_Overflow,
 } from "./joint";
+import { b2RevoluteJointWide, b2StoreRevoluteJointsWide } from "./joint_wide";
 import {
 	b2ApplyRestitution_Overflow,
 	b2ApplyRestitution_Wide,
@@ -110,8 +111,9 @@ import {
 import { B2_OVERFLOW_INDEX, b2ConstraintGraph } from "./constraint_graph";
 import { b2SplitIslandTask } from "./island";
 import { b2TrySleepIsland, b2_awakeSet } from "./solver_set";
-import { b2ComputeFatShapeAABB, b2ComputeShapeAABB, b2ComputeShapeExtent, b2GetShapeCentroid, b2MakeShapeDistanceProxy, b2ShouldShapesCollide } from "./shape";
+import { b2ComputeFatShapeAABB, b2ComputeFatShapeAABBAt, b2ComputeShapeAABB, b2ComputeShapeExtent, b2GetShapeCentroid, b2MakeShapeDistanceProxy, b2Shape, b2ShouldShapesCollide } from "./shape";
 import { b2SensorHit, b2Visitor } from "./sensor";
+import { b2AddL, b2MulL, b2SubL, b2TransposeL } from "./simd";
 import { b2ParallelFor } from "./parallel_for";
 import { b2TaskContext, b2World } from "./physics_world";
 
@@ -200,6 +202,7 @@ export const b2_emptyJointSims = new Array<b2JointSim>();
 export const b2_emptyBodyStates = new Array<b2BodyState>();
 export const b2_emptyBodySims = new Array<b2BodySim>();
 const b2_emptyWideConstraints = new StaticArray<b2ContactConstraintWide>(0);
+const b2_emptyWideJoints = new StaticArray<b2RevoluteJointWide>(0);
 const b2_emptyIndices = new StaticArray<i32>(0);
 
 // Context for a time step. Recreated each time step.
@@ -254,6 +257,10 @@ export class b2StepContext {
 
 	jointPrepareSpans: StaticArray<b2JointPrepareSpan> = new StaticArray<b2JointPrepareSpan>(0);
 	jointCount: i32 = 0;
+
+	// Not in C: each color's joints four at a time, from colors[i].wideJointStart
+	wideJoints: StaticArray<b2RevoluteJointWide> = b2_emptyWideJoints;
+	wideJointCount: i32 = 0;
 
 	activeColorCount: i32 = 0;
 	workerCount: i32 = 0;
@@ -459,6 +466,12 @@ const B_BODYMOVEINDEX = offsetof<b2Body>("bodyMoveIndex");
 const B_FLAGS = offsetof<b2Body>("flags");
 const B_TYPE = offsetof<b2Body>("type");
 const B_GENERATION = offsetof<b2Body>("generation");
+const S_NEXT = offsetof<b2Shape>("nextShapeId");
+const S_SENSORINDEX = offsetof<b2Shape>("sensorIndex");
+const S_AABBMARGIN = offsetof<b2Shape>("aabbMargin");
+const S_AABB = offsetof<b2Shape>("aabb");
+const S_LOCALCENTROID = offsetof<b2Shape>("localCentroid");
+const S_PROXYKEY = offsetof<b2Shape>("proxyKey");
 const ME_USERDATA = offsetof<b2BodyMoveEvent>("userData");
 const ME_TRANSFORM = offsetof<b2BodyMoveEvent>("transform");
 const ME_BODYID = offsetof<b2BodyMoveEvent>("bodyId");
@@ -508,6 +521,39 @@ function b2IntegrateVelocitiesTask(block: b2SolverBlock, context: b2StepContext)
 	}
 }
 
+// Four states at once. Returns false, having written nothing, when one is locked or over a speed limit.
+@inline function b2IntegratePositions4(p: usize, h: f32, maxLinearSpeedSquared: f32, maxAngularSpeedSquared: f32): bool {
+	const SIZE = sizeof<b2BodyState>();
+	let r0 = b2TransposeL<v128>(v128.load(p), v128.load(p + SIZE), v128.load(p + 2 * SIZE), v128.load(p + 3 * SIZE));
+	let vX = r0.c0;
+	let vY = r0.c1;
+	let w = r0.c2;
+	let locked = v128.and(r0.c3, i32x4.splat(<i32>(b2_lockLinearX | b2_lockLinearY | b2_lockAngularZ)));
+	let fast = f32x4.gt(b2AddL(b2MulL(vX, vX), b2MulL(vY, vY)), f32x4.splat(maxLinearSpeedSquared));
+	let spinning = f32x4.gt(b2MulL(w, w), f32x4.splat(maxAngularSpeedSquared));
+	if (v128.any_true(v128.or(locked, v128.or(fast, spinning)))) {
+		return false;
+	}
+
+	let d = p + BS_DP;
+	let r1 = b2TransposeL<v128>(v128.load(d), v128.load(d + SIZE), v128.load(d + 2 * SIZE), v128.load(d + 3 * SIZE));
+	let hW = f32x4.splat(h);
+	let angle = b2MulL(hW, w);
+
+	// b2IntegrateRotation
+	let c = b2SubL(r1.c2, b2MulL(angle, r1.c3));
+	let s = b2AddL(r1.c3, b2MulL(angle, r1.c2));
+	let mag = f32x4.sqrt(b2AddL(b2MulL(s, s), b2MulL(c, c)));
+	let invMag = v128.and(f32x4.div(f32x4.splat(1.0), mag), f32x4.gt(mag, f32x4.splat(0.0)));
+
+	let o = b2TransposeL<v128>(b2AddL(r1.c0, b2MulL(hW, vX)), b2AddL(r1.c1, b2MulL(hW, vY)), b2MulL(c, invMag), b2MulL(s, invMag));
+	v128.store(d, o.c0);
+	v128.store(d + SIZE, o.c1);
+	v128.store(d + 2 * SIZE, o.c2);
+	v128.store(d + 3 * SIZE, o.c3);
+	return true;
+}
+
 @noinline
 function b2IntegratePositionsTask(block: b2SolverBlock, context: b2StepContext): void {
 	let states = b2ArrayData(context.states);
@@ -518,7 +564,19 @@ function b2IntegratePositionsTask(block: b2SolverBlock, context: b2StepContext):
 	let maxAngularSpeedSquared = maxAngularSpeed * maxAngularSpeed;
 
 	let endIndex = block.startIndex + <i32>block.count;
+	let nextWide = block.startIndex;
 	for (let i = block.startIndex; i < endIndex; ++i) {
+		if (ASC_FEATURE_SIMD && i == nextWide) {
+			while (i + 4 <= endIndex && b2IntegratePositions4(states + <usize>i * sizeof<b2BodyState>(), h, maxLinearSpeedSquared, maxAngularSpeedSquared)) {
+				i += 4;
+			}
+			if (i == endIndex) {
+				break;
+			}
+			// A refused group goes one at a time
+			nextWide = i + 4;
+		}
+
 		let state = states + <usize>i * sizeof<b2BodyState>();
 
 		let v = load<b2Vec2>(state + BS_V);
@@ -582,7 +640,7 @@ export class b2ContinuousContext {
 const B2_CORE_FRACTION: f32 = 0.25;
 
 // This is called from b2DynamicTree_OverlapAABB for continuous collision
-function b2ContinuousQueryCallback(proxyId: i32, userData: u64, continuousContext: b2ContinuousContext): bool {
+function b2ContinuousQueryCallback(_proxyId: i32, userData: u64, continuousContext: b2ContinuousContext): bool {
 	let shapeId = <i32>userData;
 	let world = continuousContext.world!;
 	let fastShapeId = continuousContext.fastShapeId;
@@ -778,25 +836,30 @@ function b2SolveContinuous(world: b2World, bodySimIndex: i32, taskContext: b2Tas
 
 	let isBullet = (load<u32>(fastBodySim + SIM_FLAGS) & b2_isBullet) != 0;
 
-	let shapeId = world.bodies[fastBodyId].headShapeId;
+	let shapes = b2ArrayData(world.shapes);
+	let fatAABBs = b2ArrayData(world.fatAABBs);
+	let headShapeId = world.bodies[fastBodyId].headShapeId;
+	let shapeId = headShapeId;
 	while (shapeId != B2_NULL_INDEX) {
 		let fastShapeId = shapeId;
-		shapeId = world.shapes[fastShapeId].nextShapeId;
+		let shape = shapes + <usize>shapeId * sizeof<b2Shape>();
+		shapeId = load<i32>(shape + S_NEXT);
 
 		context.fastShapeId = fastShapeId;
-		context.centroid1 = b2TransformPoint(xf1, world.shapes[fastShapeId].localCentroid);
-		context.centroid2 = b2TransformPoint(xf2, world.shapes[fastShapeId].localCentroid);
+		let localCentroid = load<b2Vec2>(shape + S_LOCALCENTROID);
+		context.centroid1 = b2TransformPoint(xf1, localCentroid);
+		context.centroid2 = b2TransformPoint(xf2, localCentroid);
 
-		let box1 = world.shapes[fastShapeId].aabb;
+		let box1 = load<b2AABB>(shape + S_AABB);
 
 		// xf2 is in the base frame, compute the tight box near the origin then lift to world
 		let box2 = b2OffsetAABB(b2ComputeShapeAABB(world, fastShapeId, b2MakeWorldTransform(xf2)), base);
 
 		// Store this to avoid double computation in the case there is no impact event
-		world.shapes[fastShapeId].aabb = box2;
+		store<b2AABB>(shape + S_AABB, box2);
 
 		// No continuous collision for sensors (but still need the updated bounds)
-		if (world.shapes[fastShapeId].sensorIndex != B2_NULL_INDEX) {
+		if (load<i32>(shape + S_SENSORINDEX) != B2_NULL_INDEX) {
 			continue;
 		}
 
@@ -846,26 +909,28 @@ function b2SolveContinuous(world: b2World, bodySimIndex: i32, taskContext: b2Tas
 		// Prepare AABBs for broad-phase.
 		// Even though a body is fast, it may not move much. So the AABB may not need enlargement.
 
-		shapeId = world.bodies[fastBodyId].headShapeId;
+		shapeId = headShapeId;
 		while (shapeId != B2_NULL_INDEX) {
 			// Must recompute aabb at the interpolated transform
-			let aabb = b2ComputeFatShapeAABB(world, shapeId, transform, speculativeDistance);
-			world.shapes[shapeId].aabb = aabb;
+			let shape = shapes + <usize>shapeId * sizeof<b2Shape>();
+			let aabb = b2ComputeFatShapeAABBAt(world, shapeId, shape, transform, speculativeDistance);
+			store<b2AABB>(shape + S_AABB, aabb);
 
-			if (b2AABB_Contains(world.fatAABBs[shapeId], aabb) == false) {
-				let fatAABB = b2InflateAABB(aabb, world.shapes[shapeId].aabbMargin);
-				world.fatAABBs[shapeId] = fatAABB;
+			let fat = fatAABBs + <usize>shapeId * sizeof<b2AABB>();
+			if (b2AABB_Contains(load<b2AABB>(fat), aabb) == false) {
+				let fatAABB = b2InflateAABB(aabb, load<f32>(shape + S_AABBMARGIN));
+				store<b2AABB>(fat, fatAABB);
 
 				// Regular bodies mark the hierarchy as enlarged using atomic operations.
 				// Bullets are handled separately at a later stage.
 				if (isBullet == false) {
-					b2BroadPhase_MarkProxyMoved(world.broadPhase, world.shapes[shapeId].proxyKey, fatAABB);
+					b2BroadPhase_MarkProxyMoved(world.broadPhase, load<i32>(shape + S_PROXYKEY), fatAABB);
 				} else {
 					store<u32>(fastBodySim + SIM_FLAGS, load<u32>(fastBodySim + SIM_FLAGS) | b2_enlargeBulletBounds);
 				}
 			}
 
-			shapeId = world.shapes[shapeId].nextShapeId;
+			shapeId = load<i32>(shape + S_NEXT);
 		}
 	} else {
 		// No time of impact event
@@ -875,24 +940,27 @@ function b2SolveContinuous(world: b2World, bodySimIndex: i32, taskContext: b2Tas
 		store<b2Vec2>(fastBodySim + SIM_CENTER0, load<b2Vec2>(fastBodySim + SIM_CENTER));
 
 		// Prepare AABBs for broad-phase
-		shapeId = world.bodies[fastBodyId].headShapeId;
+		shapeId = headShapeId;
 		while (shapeId != B2_NULL_INDEX) {
 			// shape->aabb is still valid from above
+			let shape = shapes + <usize>shapeId * sizeof<b2Shape>();
+			let aabb = load<b2AABB>(shape + S_AABB);
 
-			if (b2AABB_Contains(world.fatAABBs[shapeId], world.shapes[shapeId].aabb) == false) {
+			let fat = fatAABBs + <usize>shapeId * sizeof<b2AABB>();
+			if (b2AABB_Contains(load<b2AABB>(fat), aabb) == false) {
 				// Note: far from the origin the margin can be snapped to the nearest ULP.
 				// This relevant for DP mode. So we lose the broad-phase hysteresis.
-				let fatAABB = b2InflateAABB(world.shapes[shapeId].aabb, world.shapes[shapeId].aabbMargin);
-				world.fatAABBs[shapeId] = fatAABB;
+				let fatAABB = b2InflateAABB(aabb, load<f32>(shape + S_AABBMARGIN));
+				store<b2AABB>(fat, fatAABB);
 
 				if (isBullet == false) {
-					b2BroadPhase_MarkProxyMoved(world.broadPhase, world.shapes[shapeId].proxyKey, fatAABB);
+					b2BroadPhase_MarkProxyMoved(world.broadPhase, load<i32>(shape + S_PROXYKEY), fatAABB);
 				} else {
 					store<u32>(fastBodySim + SIM_FLAGS, load<u32>(fastBodySim + SIM_FLAGS) | b2_enlargeBulletBounds);
 				}
 			}
 
-			shapeId = world.shapes[shapeId].nextShapeId;
+			shapeId = load<i32>(shape + S_NEXT);
 		}
 	}
 
@@ -950,7 +1018,8 @@ function b2FinalizeBody(world: b2World, stepContext: b2StepContext, taskContext:
 	let w = load<f32>(state + BS_W);
 	let simBodyId = load<i32>(sim + SIM_BODYID);
 
-	if (b2IsValidVec2(v) == false || b2IsValidFloat(w) == false) {
+	// A difference with itself is zero for every finite value
+	if (!((v.x - v.x) + (v.y - v.y) + (w - w) == 0.0)) {
 		result |= b2_finalizeUnstable;
 	}
 
@@ -1060,10 +1129,13 @@ function b2FinalizeBody(world: b2World, stepContext: b2StepContext, taskContext:
 	}
 
 	// Update shapes AABBs
-	let transform = load<b2Transform>(sim + SIM_TRANSFORM);
-	let isFast = (load<u32>(sim + SIM_FLAGS) & b2_isFast) != 0;
+	let transform = b2Transform(transformP, q);
+	let isFast = (simFlags & b2_isFast) != 0;
+	let shapes = b2ArrayData(world.shapes);
+	let fatAABBs = b2ArrayData(world.fatAABBs);
 	let shapeId = load<i32>(body + B_HEADSHAPEID);
 	while (shapeId != B2_NULL_INDEX) {
+		let shape = shapes + <usize>shapeId * sizeof<b2Shape>();
 		if (isFast) {
 			// For fast non-bullet bodies the AABB has already been updated in b2SolveContinuous
 			// For fast bullet bodies the AABB will be updated at a later stage
@@ -1074,22 +1146,23 @@ function b2FinalizeBody(world: b2World, stepContext: b2StepContext, taskContext:
 		} else {
 			// Update bounds for slow bodies, including slow bullets.
 
-			let aabb = b2ComputeFatShapeAABB(world, shapeId, transform, speculativeDistance);
-			world.shapes[shapeId].aabb = aabb;
+			let aabb = b2ComputeFatShapeAABBAt(world, shapeId, shape, transform, speculativeDistance);
+			store<b2AABB>(shape + S_AABB, aabb);
 
-			if (b2AABB_Contains(world.fatAABBs[shapeId], aabb) == false) {
-				let fatAABB = b2InflateAABB(aabb, world.shapes[shapeId].aabbMargin);
-				world.fatAABBs[shapeId] = fatAABB;
+			let fat = fatAABBs + <usize>shapeId * sizeof<b2AABB>();
+			if (b2AABB_Contains(load<b2AABB>(fat), aabb) == false) {
+				let fatAABB = b2InflateAABB(aabb, load<f32>(shape + S_AABBMARGIN));
+				store<b2AABB>(fat, fatAABB);
 
 				// Mark the hierarchy as enlarged using atomic operations.
-				b2BroadPhase_MarkProxyMoved(world.broadPhase, world.shapes[shapeId].proxyKey, fatAABB);
+				b2BroadPhase_MarkProxyMoved(world.broadPhase, load<i32>(shape + S_PROXYKEY), fatAABB);
 
 				// Bit-set to keep the move array sorted
 				b2SetBit(enlargedSimBitSet, <u32>simIndex);
 			}
 		}
 
-		shapeId = world.shapes[shapeId].nextShapeId;
+		shapeId = load<i32>(shape + S_NEXT);
 	}
 
 	return result;
@@ -1192,6 +1265,10 @@ export function b2FinishParallelFinalize(world: b2World, stepContext: b2StepCont
 	}
 }
 
+@inline function b2AlignFour(count: i32): i32 {
+	return (count + 3) & ~3;
+}
+
 struct b2BlockDim {
 	// number of items per block (except last block)
 	size: i32 = 0;
@@ -1217,7 +1294,8 @@ function b2ComputeBlockCount(itemCount: i32, minSize: i32, maxBlockCount: i32): 
 	if (itemCount <= minSize * maxBlockCount) {
 		dim.size = minSize;
 	} else {
-		dim.size = (itemCount + maxBlockCount - 1) / maxBlockCount;
+		// A multiple of four, so blocks split no wide joint
+		dim.size = b2AlignFour((itemCount + maxBlockCount - 1) / maxBlockCount);
 	}
 
 	dim.count = (itemCount + dim.size - 1) / dim.size;
@@ -1644,6 +1722,9 @@ export function b2SolverWorker(context: b2StepContext, workerIndex: i32, part: P
 
 		// Store impulses
 		b2StoreImpulses_Overflow(context);
+		if (ASC_FEATURE_SIMD) {
+			b2StoreRevoluteJointsWide(context.wideJoints, context.wideJointCount);
+		}
 
 		syncBits = b2SyncBits(contactSyncIndex, stageIndex);
 		B2_ASSERT(stages[stageIndex].type == b2_stageStoreImpulses);
@@ -1726,6 +1807,7 @@ class b2SolverScratch {
 	stages: StaticArray<b2SolverStage> = new StaticArray<b2SolverStage>(0);
 	bodyBlocks: StaticArray<b2SyncBlock> = new StaticArray<b2SyncBlock>(0);
 	contactBlocks: StaticArray<b2SyncBlock> = new StaticArray<b2SyncBlock>(0);
+	wideJoints: StaticArray<b2RevoluteJointWide> = b2_emptyWideJoints;
 	jointBlocks: StaticArray<b2SyncBlock> = new StaticArray<b2SyncBlock>(0);
 	graphBlocks: StaticArray<b2SyncBlock> = new StaticArray<b2SyncBlock>(0);
 
@@ -1769,6 +1851,10 @@ function b2ReserveSyncBlocks(a: StaticArray<b2SyncBlock>, count: i32): StaticArr
 
 function b2ReserveWideConstraints(a: StaticArray<b2ContactConstraintWide>, count: i32): StaticArray<b2ContactConstraintWide> {
 	return a.length >= count ? a : new StaticArray<b2ContactConstraintWide>(b2GrowCapacity(count));
+}
+
+function b2ReserveWideJoints(a: StaticArray<b2RevoluteJointWide>, count: i32): StaticArray<b2RevoluteJointWide> {
+	return a.length >= count ? a : new StaticArray<b2RevoluteJointWide>(b2GrowCapacity(count));
 }
 
 function b2ReserveContactConstraints(a: StaticArray<b2ContactConstraint>, count: i32): StaticArray<b2ContactConstraint> {
@@ -1871,7 +1957,7 @@ export function b2Solve(world: b2World, stepContext: b2StepContext): void {
 			colorContactCounts[c] = colorContactCountW;
 
 			colorJointCounts[c] = colorJointCount;
-			jointCount += colorJointCount;
+			jointCount += b2AlignFour(colorJointCount);
 
 			// Graph solver block dimensions
 			let contactDim = b2ComputeBlockCount(colorContactCountW, minContactsPerBlock, maxBlockCount);
@@ -1893,6 +1979,10 @@ export function b2Solve(world: b2World, stepContext: b2StepContext): void {
 		B2_ASSERT(b2GetWideContactConstraintByteCount(world.simdWidth) == <i32>sizeof<b2ContactConstraintWide>());
 		scratch.wideConstraints = b2ReserveWideConstraints(scratch.wideConstraints, wideContactCount);
 		let wideContactConstraints = scratch.wideConstraints;
+
+		if (ASC_FEATURE_SIMD) {
+			scratch.wideJoints = b2ReserveWideJoints(scratch.wideJoints, jointCount >> 2);
+		}
 
 		let overflow = colors[B2_OVERFLOW_INDEX];
 		let overflowCount = overflow.contactSims.length;
@@ -1943,7 +2033,8 @@ export function b2Solve(world: b2World, stepContext: b2StepContext): void {
 				jointSpan.start = jointBase;
 				jointSpan.count = color.jointSims.length;
 				jointSpan.joints = color.jointSims;
-				jointBase += color.jointSims.length;
+				color.wideJointStart = jointBase >> 2;
+				jointBase += b2AlignFour(color.jointSims.length);
 			}
 
 			// Sentinel
@@ -2100,6 +2191,8 @@ export function b2Solve(world: b2World, stepContext: b2StepContext): void {
 		stepContext.contactPrepareSpans = contactPrepareSpans;
 		stepContext.wideContactCount = wideContactCount;
 		stepContext.jointPrepareSpans = jointPrepareSpans;
+		stepContext.wideJoints = scratch.wideJoints;
+		stepContext.wideJointCount = jointCount >> 2;
 		b2AtomicStoreU32(b2StepAtomic(stepContext, SC_SYNCBITS), 0);
 		b2AtomicStoreInt(b2StepAtomic(stepContext, SC_MAINCLAIMED), 0);
 		b2AtomicStoreInt(b2StepAtomic(stepContext, SC_SLEEPINGWORKERS), 0);

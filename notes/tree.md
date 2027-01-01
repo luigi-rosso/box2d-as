@@ -118,3 +118,10 @@ export function b(): i32 { return foo(); }
 
 An existing import with a broken body that nothing reaches compiles. This is why broad_phase is two
 files; a lazy import (resolve on first use) would let one file serve both.
+
+## Rebuild leaves
+
+A rebuild sorts 16 byte leaves, a center and the node's index, where C has an array each of indices, nodes and
+centers. The partition finds which leaves are below the pivot first, as bits, then makes C's swaps in C's order, so the
+tree is the same. Leaves are read from the old nodes when they are placed. `b2DynamicTree_GetByteCount` still counts
+C's arrays.

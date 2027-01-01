@@ -506,6 +506,15 @@ export struct b2TreeProxy {
 	next: i32 = 0;
 }
 
+/// A leaf of a tree rebuild, a proxy or a retained subtree
+export struct b2RebuildLeaf {
+	center: b2Vec2 = b2Vec2();
+
+	/// In the old nodes
+	node: i32 = 0;
+	padding: i32 = 0;
+}
+
 /// Opaque dynamic tree. C pointers become arrays; growth replaces an array with a larger copy.
 export class b2DynamicTree {
 	/// Array of nodes. The root is at index zero and index 1 is empty. Otherwise siblings are
@@ -539,20 +548,11 @@ export class b2DynamicTree {
 	/// Array of nodes for rebuild.
 	swapNodes: StaticArray<b2TreeNode> = new StaticArray<b2TreeNode>(0);
 
-	/// Leaf indices for rebuild
-	leafIndices: StaticArray<i32> = new StaticArray<i32>(0);
+	/// Leaves for the rebuild, in place of C's array each of indices, nodes, boxes and centers
+	leaves: StaticArray<b2RebuildLeaf> = new StaticArray<b2RebuildLeaf>(0);
 
-	/// Leaves for the rebuild. May represent a proxy or a retained subtree.
-	leafNodes: StaticArray<b2TreeNode> = new StaticArray<b2TreeNode>(0);
-
-	/// Leaf bounding boxes for rebuild
-	leafBoxes: StaticArray<b2AABB> = new StaticArray<b2AABB>(0);
-
-	/// Leaf bounding box centers for rebuild
-	leafCenters: StaticArray<b2Vec2> = new StaticArray<b2Vec2>(0);
-
-	/// Bins for sorting during rebuild
-	binIndices: StaticArray<i32> = new StaticArray<i32>(0);
+	/// A bit per leaf for the rebuild, on when it is below the pivot
+	leavesBelow: StaticArray<u64> = new StaticArray<u64>(0);
 
 	/// Allocated space for rebuilding
 	rebuildCapacity: i32 = 0;

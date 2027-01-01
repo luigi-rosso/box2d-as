@@ -4,6 +4,7 @@
 
 import { B2_ASSERT, B2_ASSERT_ENABLED, B2_ENABLE_VALIDATION, B2_NULL_INDEX, FLT_MAX } from "./core";
 import {
+	b2MinInt,
 	b2AABB,
 	b2AABB_Center,
 	b2AABB_Contains,
@@ -30,13 +31,14 @@ import {
 import {
 	b2BoxCastInput,
 	b2DynamicTree,
+	b2RebuildLeaf,
 	b2RayCastInput,
 	b2TreeNode,
 	b2TreeProxy,
 	b2TreeStats,
 } from "./collision";
 import { b2EnlargeAABB, b2Perimeter } from "./aabb";
-import { b2LoadAABBV, b2OverlapNode, b2StoreAABBV, b2UnionPairV, b2UnionV } from "./simd";
+import { b2LoadAABBV, b2OverlapNode, b2SetLoadL, b2StoreAABBV, b2UnionPairV, b2UnionV } from "./simd";
 
 // dynamic_tree.h
 
@@ -175,11 +177,8 @@ function b2ResetDynamicTree(tree: b2DynamicTree): void {
 	tree.proxyCapacity = 0;
 	tree.proxyFreeList = 0;
 	tree.swapNodes = new StaticArray<b2TreeNode>(0);
-	tree.leafIndices = new StaticArray<i32>(0);
-	tree.leafNodes = new StaticArray<b2TreeNode>(0);
-	tree.leafBoxes = new StaticArray<b2AABB>(0);
-	tree.leafCenters = new StaticArray<b2Vec2>(0);
-	tree.binIndices = new StaticArray<i32>(0);
+	tree.leaves = new StaticArray<b2RebuildLeaf>(0);
+	tree.leavesBelow = new StaticArray<u64>(0);
 	tree.rebuildCapacity = 0;
 	tree.dfsOrdered = false;
 }
@@ -803,7 +802,7 @@ function b2ValidateSubtree(tree: b2DynamicTree, nodeIndex: i32, leafCount: ref i
 	let c2 = tree.nodes[pair + 1];
 	B2_ASSERT(b2AABB_Contains(node.aabb, c1.aabb));
 	B2_ASSERT(b2AABB_Contains(node.aabb, c2.aabb));
-	B2_ASSERT(b2IsNodeMoved(node) == (b2IsNodeMoved(c1) || b2IsNodeMoved(c2)));
+	B2_ASSERT(b2IsNodeMoved(node) == (b2IsNodeMoved(c1) ? true : b2IsNodeMoved(c2)));
 
 	// A bad tree can stack overflow, but that is validation on its own.
 	let height1 = b2ValidateSubtree(tree, pair, leafCount);
@@ -876,7 +875,7 @@ export function b2DynamicTree_GetByteCount(tree: b2DynamicTree): i32 {
 	size += tree.proxyCapacity * B2_TREE_PROXY_BYTES;
 	size += tree.swapNodes.length == 0 ? 0 : tree.nodeCapacity * B2_TREE_NODE_BYTES;
 
-	// leafIndices
+	// C's rebuild arrays: leafIndices
 	size += tree.rebuildCapacity * sizeof<i32>();
 	// leafNodes
 	size += tree.rebuildCapacity * B2_TREE_NODE_BYTES;
@@ -1328,87 +1327,138 @@ export function b2DynamicTree_CastBox<V>(tree: b2DynamicTree, input: b2BoxCastIn
 
 // Median split == 0, Surface area heuristic == 1. C compiles only the median split.
 
-// Median split heuristic. C's pointers into the leaf arrays become the arrays plus a base index.
-// Unchecked: every index is in [base, base + count), which b2BuildTree keeps inside the rebuild's leaf arrays
-@unchecked
-function b2PartitionMid(indices: StaticArray<i32>, centers: StaticArray<b2Vec2>, base: i32, count: i32): i32 {
+const LEAF_SIZE = sizeof<b2RebuildLeaf>();
+
+@inline function b2SwapLeaves(a: usize, b: usize): void {
+	if (ASC_FEATURE_SIMD) {
+		let temp = v128.load(a);
+		v128.store(a, v128.load(b));
+		v128.store(b, temp);
+	} else {
+		let temp = load<b2RebuildLeaf>(a);
+		store<b2RebuildLeaf>(a, load<b2RebuildLeaf>(b));
+		store<b2RebuildLeaf>(b, temp);
+	}
+}
+
+// Median split heuristic, over count leaves at an address
+function b2PartitionMid(leaves: usize, below: StaticArray<u64>, count: i32): i32 {
 	// Handle trivial case
 	if (count <= 2) {
 		return count / 2;
 	}
 
-	let lowerBound = centers[base];
-	let upperBound = centers[base];
-
-	for (let i = 1; i < count; ++i) {
-		lowerBound = b2Min(lowerBound, centers[base + i]);
-		upperBound = b2Max(upperBound, centers[base + i]);
+	let lowerBound = load<b2Vec2>(leaves);
+	let upperBound = lowerBound;
+	let end = leaves + <usize>count * LEAF_SIZE;
+	if (ASC_FEATURE_SIMD) {
+		let lower = v128.load(leaves);
+		let upper = lower;
+		for (let p = leaves + LEAF_SIZE; p < end; p += LEAF_SIZE) {
+			let center = v128.load(p);
+			lower = f32x4.pmin(lower, center);
+			upper = f32x4.pmax(upper, center);
+		}
+		lowerBound = b2Vec2(f32x4.extract_lane(lower, 0), f32x4.extract_lane(lower, 1));
+		upperBound = b2Vec2(f32x4.extract_lane(upper, 0), f32x4.extract_lane(upper, 1));
+	} else {
+		for (let p = leaves + LEAF_SIZE; p < end; p += LEAF_SIZE) {
+			lowerBound = b2Min(lowerBound, load<b2Vec2>(p));
+			upperBound = b2Max(upperBound, load<b2Vec2>(p));
+		}
 	}
 
 	let d = b2Sub(upperBound, lowerBound);
-	let c = b2Vec2(0.5 * (lowerBound.x + upperBound.x), 0.5 * (lowerBound.y + upperBound.y));
-
-	// Partition longest axis using the Hoare partition scheme
-	// https://en.wikipedia.org/wiki/Quicksort
-	// https://nicholasvadivelu.com/2021/01/11/array-partition/
-	let i1 = 0;
-	let i2 = count;
-	if (d.x > d.y) {
-		let pivot = c.x;
-
-		while (i1 < i2) {
-			while (i1 < i2 && centers[base + i1].x < pivot) {
-				i1 += 1;
-			}
-
-			while (i1 < i2 && centers[base + i2 - 1].x >= pivot) {
-				i2 -= 1;
-			}
-
-			if (i1 < i2) {
-				b2SwapLeaves(indices, centers, base + i1, base + i2 - 1);
-				i1 += 1;
-				i2 -= 1;
-			}
-		}
-	} else {
-		let pivot = c.y;
-
-		while (i1 < i2) {
-			while (i1 < i2 && centers[base + i1].y < pivot) {
-				i1 += 1;
-			}
-
-			while (i1 < i2 && centers[base + i2 - 1].y >= pivot) {
-				i2 -= 1;
-			}
-
-			if (i1 < i2) {
-				b2SwapLeaves(indices, centers, base + i1, base + i2 - 1);
-				i1 += 1;
-				i2 -= 1;
-			}
-		}
-	}
-	if (B2_ASSERT_ENABLED) B2_ASSERT(i1 == i2);
-
-	if (i1 > 0 && i1 < count) {
-		return i1;
-	}
-
-	return count / 2;
+	let middle =
+		d.x > d.y
+			? b2PartitionAxis(leaves, below, count, 0, 0.5 * (lowerBound.x + upperBound.x))
+			: b2PartitionAxis(leaves, below, count, 4, 0.5 * (lowerBound.y + upperBound.y));
+	return 0 < middle && middle < count ? middle : count / 2;
 }
 
-// Swap indices and centers. Only b2PartitionMid calls it, with indices in its range.
-@unchecked
-@inline function b2SwapLeaves(indices: StaticArray<i32>, centers: StaticArray<b2Vec2>, a: i32, b: i32): void {
-	let tempIndex = indices[a];
-	indices[a] = indices[b];
-	indices[b] = tempIndex;
+// Which of at most 64 leaves are below the pivot, on the axis the address points at
+@inline function b2LeavesBelow(leaves: usize, count: i32, pivot: f32): u64 {
+	let bits: u64 = 0;
+	let i = 0;
+	if (ASC_FEATURE_SIMD) {
+		let pivots = f32x4.splat(pivot);
+		for (; i + 4 <= count; i += 4) {
+			let p = leaves + <usize>i * LEAF_SIZE;
+			let values = b2SetLoadL<v128>(p, p + LEAF_SIZE, p + 2 * LEAF_SIZE, p + 3 * LEAF_SIZE);
+			bits |= <u64>i32x4.bitmask(f32x4.lt(values, pivots)) << <u64>i;
+		}
+	}
+	for (; i < count; ++i) {
+		bits |= <u64>(load<f32>(leaves + <usize>i * LEAF_SIZE) < pivot ? 1 : 0) << <u64>i;
+	}
+	return bits;
+}
 
-	let tempCenter = centers[a];
-	centers[a] = centers[b];
-	centers[b] = tempCenter;
+// b2PartitionAxis of at most 64 leaves
+@unchecked
+function b2PartitionFew(leaves: usize, count: i32, axis: usize, pivot: f32): i32 {
+	let bits = b2LeavesBelow(leaves + axis, count, pivot);
+	let middle = <i32>popcnt<u64>(bits);
+	if (middle == 64) {
+		return middle;
+	}
+
+	let left = ~bits & ((<u64>1 << <u64>middle) - 1);
+	let right = bits >> <u64>middle << <u64>middle;
+	while (left != 0) {
+		let bit = 63 - <i32>clz<u64>(right);
+		b2SwapLeaves(leaves + <usize>ctz<u64>(left) * LEAF_SIZE, leaves + <usize>bit * LEAF_SIZE);
+		left &= left - 1;
+		right ^= <u64>1 << <u64>bit;
+	}
+	return middle;
+}
+
+// C's Hoare partition swaps the first leaf not below the pivot with the last one below it, and so on. Which are below
+// is hard to predict, so it is found for all of them first, as bits, and then the same swaps are made.
+@unchecked
+function b2PartitionAxis(leaves: usize, below: StaticArray<u64>, count: i32, axis: usize, pivot: f32): i32 {
+	if (count <= 64) {
+		return b2PartitionFew(leaves, count, axis, pivot);
+	}
+
+	let middle = 0;
+	let wordCount = (count + 63) >> 6;
+	for (let word = 0; word < wordCount; ++word) {
+		let p = leaves + axis + <usize>(64 * word) * LEAF_SIZE;
+		let bits = b2LeavesBelow(p, b2MinInt(count - 64 * word, 64), pivot);
+		below[word] = bits;
+		middle += <i32>popcnt<u64>(bits);
+	}
+
+	let leftWord = 0;
+	let left = ~below[0];
+	let rightWord = wordCount - 1;
+	let right = below[rightWord];
+	while (true) {
+		while (left == 0) {
+			leftWord += 1;
+			if (64 * leftWord >= middle) {
+				return middle;
+			}
+			left = ~below[leftWord];
+		}
+		let i = 64 * leftWord + <i32>ctz<u64>(left);
+		if (i >= middle) {
+			return middle;
+		}
+
+		// Each leaf on the wrong side of the middle has a match on the other side
+		while (right == 0) {
+			rightWord -= 1;
+			right = below[rightWord];
+		}
+		let bit = 63 - <i32>clz<u64>(right);
+		left &= left - 1;
+		right ^= <u64>1 << <u64>bit;
+		b2SwapLeaves(leaves + <usize>i * LEAF_SIZE, leaves + <usize>(64 * rightWord + bit) * LEAF_SIZE);
+	}
+	return middle;
 }
 
 // Temporary data used to track the rebuild of a tree node.
@@ -1520,7 +1570,9 @@ function b2CopySubtree(tree: b2DynamicTree, node: b2TreeNode, newIndex: i32): vo
 	}
 }
 
-@inline function b2PlaceLeaf(tree: b2DynamicTree, leaf: b2TreeNode, newIndex: i32): void {
+@inline function b2PlaceLeaf(tree: b2DynamicTree, address: usize, newIndex: i32): void {
+	let leaf = tree.nodes[load<i32>(address + offsetof<b2RebuildLeaf>("node"))];
+	leaf.flagIndex &= ~B2_MOVED_NODE;
 	if (b2IsLeaf(leaf)) {
 		tree.swapNodes[newIndex] = leaf;
 		tree.proxies[b2GetProxyId(leaf)].node = newIndex;
@@ -1531,9 +1583,8 @@ function b2CopySubtree(tree: b2DynamicTree, node: b2TreeNode, newIndex: i32): vo
 
 function b2BuildTree(tree: b2DynamicTree, leafCount: i32): void {
 	let nodes = tree.swapNodes;
-	let leaves = tree.leafNodes;
-	let leafIndices = tree.leafIndices;
-	let leafCenters = tree.leafCenters;
+	let leaves = changetype<usize>(tree.leaves);
+	let below = tree.leavesBelow;
 
 	// Bump allocation into the swap nodes.
 	tree.nodeEnd = 2;
@@ -1542,7 +1593,7 @@ function b2BuildTree(tree: b2DynamicTree, leafCount: i32): void {
 	tree.parents[B2_ROOT_NODE + 1] = B2_NULL_INDEX;
 
 	if (leafCount == 1) {
-		b2PlaceLeaf(tree, leaves[leafIndices[0]], B2_ROOT_NODE);
+		b2PlaceLeaf(tree, leaves, B2_ROOT_NODE);
 		return;
 	}
 
@@ -1554,7 +1605,7 @@ function b2BuildTree(tree: b2DynamicTree, leafCount: i32): void {
 	stack[0].childCount = -1;
 	stack[0].startIndex = 0;
 	stack[0].endIndex = leafCount;
-	stack[0].splitIndex = b2PartitionMid(leafIndices, leafCenters, 0, leafCount);
+	stack[0].splitIndex = b2PartitionMid(leaves, below, leafCount);
 
 	while (true) {
 		ref item = stack[top];
@@ -1578,8 +1629,17 @@ function b2BuildTree(tree: b2DynamicTree, leafCount: i32): void {
 		if (B2_ASSERT_ENABLED) B2_ASSERT(count > 0);
 
 		let nodeIndex = item.pair + slot;
+		let first = leaves + <usize>startIndex * LEAF_SIZE;
 		if (count == 1) {
-			b2PlaceLeaf(tree, leaves[leafIndices[startIndex]], nodeIndex);
+			b2PlaceLeaf(tree, first, nodeIndex);
+			continue;
+		}
+
+		if (count == 2) {
+			let pair = b2BumpPair(tree, nodeIndex);
+			b2PlaceLeaf(tree, first, pair);
+			b2PlaceLeaf(tree, first + LEAF_SIZE, pair + 1);
+			nodes[nodeIndex] = b2MakeInternalNode(nodes, pair);
 			continue;
 		}
 
@@ -1593,8 +1653,7 @@ function b2BuildTree(tree: b2DynamicTree, leafCount: i32): void {
 		newItem.childCount = -1;
 		newItem.startIndex = startIndex;
 		newItem.endIndex = endIndex;
-		newItem.splitIndex = startIndex;
-		newItem.splitIndex += b2PartitionMid(leafIndices, leafCenters, startIndex, count);
+		newItem.splitIndex = startIndex + b2PartitionMid(first, below, count);
 	}
 }
 
@@ -1632,9 +1691,8 @@ export function b2DynamicTree_ReserveRebuild(tree: b2DynamicTree, fullBuild: boo
 	let proxyCount = tree.proxyCount;
 	if (proxyCount > tree.rebuildCapacity) {
 		let newCapacity = proxyCount + proxyCount / 2;
-		tree.leafIndices = new StaticArray<i32>(newCapacity);
-		tree.leafNodes = new StaticArray<b2TreeNode>(newCapacity);
-		tree.leafCenters = new StaticArray<b2Vec2>(newCapacity);
+		tree.leaves = new StaticArray<b2RebuildLeaf>(newCapacity);
+		tree.leavesBelow = new StaticArray<u64>((newCapacity + 63) >> 6);
 		tree.rebuildCapacity = newCapacity;
 	}
 }
@@ -1650,9 +1708,7 @@ export function b2DynamicTree_BuildRebuild(tree: b2DynamicTree, fullBuild: bool)
 	let nodes = tree.nodes;
 	let rootFlags = nodes[B2_ROOT_NODE].flagIndex;
 	let rootMoved = (rootFlags & B2_MOVED_NODE) == B2_MOVED_NODE;
-	let leafIndices = tree.leafIndices;
-	let leaves = tree.leafNodes;
-	let leafCenters = tree.leafCenters;
+	let leaves = tree.leaves;
 
 	// Gather build leaves. A marked internal node is descended and abandoned in the old array.
 	// Everything else is a build leaf, kept subtrees included. A leaf root, or an unmarked root
@@ -1663,29 +1719,24 @@ export function b2DynamicTree_BuildRebuild(tree: b2DynamicTree, fullBuild: bool)
 	if ((rootFlags & B2_LEAF_NODE) != B2_LEAF_NODE && (fullBuild || rootMoved)) {
 		stack[stackCount++] = <i32>(rootFlags & B2_NODE_INDEX_MASK);
 	} else {
-		let node = nodes[B2_ROOT_NODE];
-		node.flagIndex &= ~B2_MOVED_NODE;
-		leafIndices[0] = 0;
-		leaves[0] = node;
-		leafCenters[0] = b2AABB_Center(node.aabb);
+		leaves[0].node = B2_ROOT_NODE;
 		leafCount = 1;
 	}
 
 	while (stackCount > 0) {
 		let pair = stack[--stackCount];
 		for (let i = 0; i < 2; ++i) {
-			let node = nodes[pair + i];
-			if (b2IsLeaf(node) == false && (fullBuild || b2IsNodeMoved(node))) {
+			ref node = nodes[pair + i];
+			let flags = node.flagIndex;
+			if ((flags & B2_LEAF_NODE) == 0 && (fullBuild || (flags & B2_MOVED_NODE) != 0)) {
 				// todo fail gracefully if the stack runs out in release
 				if (B2_ASSERT_ENABLED) B2_ASSERT(stackCount < B2_TREE_STACK_SIZE);
-				stack[stackCount++] = b2GetLeftChild(node);
+				stack[stackCount++] = <i32>(flags & B2_NODE_INDEX_MASK);
 				continue;
 			}
 
-			node.flagIndex &= ~B2_MOVED_NODE;
-			leafIndices[leafCount] = leafCount;
-			leaves[leafCount] = node;
-			leafCenters[leafCount] = b2AABB_Center(node.aabb);
+			leaves[leafCount].center = b2AABB_Center(node.aabb);
+			leaves[leafCount].node = pair + i;
 			leafCount += 1;
 		}
 	}

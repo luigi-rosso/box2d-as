@@ -53,10 +53,8 @@ static void genState( b2BodyState* s )
 	s->linearVelocity.x = vrandf( -5.0f, 5.0f );
 	s->linearVelocity.y = vrandf( -5.0f, 5.0f );
 	s->angularVelocity = vrandf( -5.0f, 5.0f );
-	s->deltaPosition.x = vrandf( -0.1f, 0.1f );
-	s->deltaPosition.y = vrandf( -0.1f, 0.1f );
-	float angle = vrandf( -0.2f, 0.2f );
-	s->deltaRotation = b2MakeRot( angle );
+	s->deltaPosition = b2Vec2_zero;
+	s->deltaRotation = b2MakeRot( 0.0f );
 }
 
 static bool isDynamic( int encoded )

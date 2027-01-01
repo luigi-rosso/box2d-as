@@ -41,6 +41,9 @@ export class b2GraphColor {
 	overflowConstraints: StaticArray<b2ContactConstraint> = b2_emptyContactConstraints;
 
 	wideConstraintCount: i32 = 0;
+
+	// Not in C: where this color's joints start in the step's wide joints
+	wideJointStart: i32 = 0;
 }
 
 export class b2ConstraintGraph {

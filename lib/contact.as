@@ -42,6 +42,7 @@ import {
 	b2ContactEndTouchEvent,
 	b2PreSolveManifold,
 	b2ShapeType,
+	b2SurfaceMaterial,
 	b2_capsuleShape,
 	b2_chainSegmentShape,
 	b2_circleShape,
@@ -49,8 +50,8 @@ import {
 	b2_segmentShape,
 	b2_shapeTypeCount,
 } from "./types";
-import { b2ArrayView, b2EncodeBodySimIndex, b2WakeBody, b2_bodyEnableContactRecycling } from "./body";
-import { b2GetShapeRadius } from "./shape";
+import { b2ArrayData, b2ArrayView, b2EncodeBodySimIndex, b2WakeBody, b2_bodyEnableContactRecycling } from "./body";
+import { b2GetShapeRadius, b2Shape } from "./shape";
 import { b2UnlinkContact } from "./island";
 import { b2GetWorld, b2World } from "./physics_world";
 import { b2_awakeSet, b2_disabledSet, b2_staticSet } from "./solver_set";
@@ -278,6 +279,14 @@ function b2MakeRegistry(primary: bool): StaticArray<bool> {
 const b2_contactRegistryHasFcn = b2MakeRegistry(false);
 const b2_contactRegistryPrimary = b2MakeRegistry(true);
 
+@inline function b2ShapeAddress(world: b2World, shapeId: i32): usize {
+	return b2ArrayData(world.shapes) + <usize>shapeId * sizeof<b2Shape>();
+}
+
+@inline function b2PolygonAddress(world: b2World, shapeId: i32): usize {
+	return b2ShapeAddress(world, shapeId) + offsetof<b2Shape>("polygon");
+}
+
 // The primary manifold function of the registry for shapeA's type against shapeB's type
 function b2ComputeLocalManifold(
 	world: b2World,
@@ -305,15 +314,15 @@ function b2ComputeLocalManifold(
 			if (typeB == b2_capsuleShape) {
 				return b2CollideSegmentAndCapsule(shapes[shapeIdA].segment, shapes[shapeIdB].capsule, xf);
 			}
-			return b2CollideSegmentAndPolygonAt(shapes[shapeIdA].segment, shapes[shapeIdB].polygon, xf, workerIndex);
+			return b2CollideSegmentAndPolygonAt(shapes[shapeIdA].segment, shapes[shapeIdB].polygon, xf, workerIndex, b2PolygonAddress(world, shapeIdB));
 		case b2_polygonShape:
 			if (typeB == b2_circleShape) {
 				return b2CollidePolygonAndCircle(shapes[shapeIdA].polygon, shapes[shapeIdB].circle, xf);
 			}
 			if (typeB == b2_capsuleShape) {
-				return b2CollidePolygonAndCapsuleAt(shapes[shapeIdA].polygon, shapes[shapeIdB].capsule, xf, workerIndex);
+				return b2CollidePolygonAndCapsuleAt(shapes[shapeIdA].polygon, shapes[shapeIdB].capsule, xf, workerIndex, b2PolygonAddress(world, shapeIdA));
 			}
-			return b2CollidePolygonsAt(shapes[shapeIdA].polygon, shapes[shapeIdB].polygon, xf, workerIndex);
+			return b2CollidePolygonsAt(shapes[shapeIdA].polygon, shapes[shapeIdB].polygon, xf, workerIndex, b2PolygonAddress(world, shapeIdA), b2PolygonAddress(world, shapeIdB));
 		default:
 			B2_ASSERT(typeA == b2_chainSegmentShape);
 			if (typeB == b2_circleShape) {
@@ -330,7 +339,13 @@ export function b2CanCollide(typeA: b2ShapeType, typeB: b2ShapeType): bool {
 	return b2_contactRegistryHasFcn[typeA * b2_shapeTypeCount + typeB];
 }
 
-function b2MixFrictionFor(world: b2World, shapeIdA: i32, shapeIdB: i32): f32 {
+const SHAPE_FRICTION: usize = offsetof<b2Shape>("material") + offsetof<b2SurfaceMaterial>("friction");
+const SHAPE_RESTITUTION: usize = offsetof<b2Shape>("material") + offsetof<b2SurfaceMaterial>("restitution");
+const SHAPE_ROLLINGRESISTANCE: usize = offsetof<b2Shape>("material") + offsetof<b2SurfaceMaterial>("rollingResistance");
+const SHAPE_TANGENTSPEED: usize = offsetof<b2Shape>("material") + offsetof<b2SurfaceMaterial>("tangentSpeed");
+const SHAPE_ENABLEHITEVENTS: usize = offsetof<b2Shape>("enableHitEvents");
+
+@inline function b2MixFrictionFor(world: b2World, shapeIdA: i32, shapeIdB: i32): f32 {
 	let shapes = b2ArrayView(world.shapes);
 
 	// A part cannot call a function value, so a world with a custom callback collides on the main lane
@@ -346,10 +361,10 @@ function b2MixFrictionFor(world: b2World, shapeIdA: i32, shapeIdB: i32): f32 {
 		}
 	}
 
-	return b2MixFriction(shapes[shapeIdA].material.friction, shapes[shapeIdB].material.friction);
+	return b2MixFriction(load<f32>(b2ShapeAddress(world, shapeIdA) + SHAPE_FRICTION), load<f32>(b2ShapeAddress(world, shapeIdB) + SHAPE_FRICTION));
 }
 
-function b2MixRestitutionFor(world: b2World, shapeIdA: i32, shapeIdB: i32): f32 {
+@inline function b2MixRestitutionFor(world: b2World, shapeIdA: i32, shapeIdB: i32): f32 {
 	let shapes = b2ArrayView(world.shapes);
 
 	if (!Parallel.inPart()) {
@@ -364,7 +379,7 @@ function b2MixRestitutionFor(world: b2World, shapeIdA: i32, shapeIdB: i32): f32 
 		}
 	}
 
-	return b2MixRestitution(shapes[shapeIdA].material.restitution, shapes[shapeIdB].material.restitution);
+	return b2MixRestitution(load<f32>(b2ShapeAddress(world, shapeIdA) + SHAPE_RESTITUTION), load<f32>(b2ShapeAddress(world, shapeIdB) + SHAPE_RESTITUTION));
 }
 
 // WARNING: this should never fail to create a contact because the pair already exists in the pairSet.
@@ -646,8 +661,17 @@ export function b2UpdateContact(
 	centerOffsetB: b2Vec2,
 	workerIndex: i32,
 ): bool {
-	// Save old manifold
-	let oldManifold = contactSim.manifold;
+	// Save what the match below reads of the old manifold
+	let oldPointCount = contactSim.manifold.pointCount;
+	let oldRollingImpulse = contactSim.manifold.rollingImpulse;
+	ref old1 = contactSim.manifold.points[0];
+	ref old2 = contactSim.manifold.points[1];
+	let oldId1 = old1.id;
+	let oldId2 = old2.id;
+	let oldNormalImpulse1 = old1.normalImpulse;
+	let oldNormalImpulse2 = old2.normalImpulse;
+	let oldTangentImpulse1 = old1.tangentImpulse;
+	let oldTangentImpulse2 = old2.tangentImpulse;
 
 	// Compute the manifold in frame A, then marshal it to world anchors relative to each shape origin.
 	// The relative pose differences the two world positions before the narrow phase runs in frame A,
@@ -656,8 +680,11 @@ export function b2UpdateContact(
 	let relativeTransform = b2InvMulWorldTransforms(transformA, transformB);
 	let local = b2ComputeLocalManifold(world, shapeIdA, shapeIdB, relativeTransform, contactSim.cache, workerIndex);
 
-	contactSim.manifold = b2Manifold();
+	if (local.pointCount < 2) {
+		contactSim.manifold = b2Manifold();
+	}
 	contactSim.manifold.normal = b2RotateVector(transformA.q, local.normal);
+	contactSim.manifold.rollingImpulse = 0.0;
 	contactSim.manifold.pointCount = local.pointCount;
 
 	let originDelta = b2SubPos(transformA.p, transformB.p);
@@ -667,16 +694,24 @@ export function b2UpdateContact(
 		mp.anchorB = b2Add(mp.anchorA, originDelta);
 		mp.separation = local.points[i].separation;
 		mp.id = local.points[i].id;
+		mp.normalImpulse = 0.0;
+		mp.tangentImpulse = 0.0;
+		mp.totalNormalImpulse = 0.0;
+		mp.normalVelocity = 0.0;
+		mp.baseSeparation = 0.0;
+		mp.persisted = false;
 	}
 
 	let shapes = b2ArrayView(world.shapes);
+	let shapeA = b2ShapeAddress(world, shapeIdA);
+	let shapeB = b2ShapeAddress(world, shapeIdB);
 
 	// Keep these updated in case the values on the shapes are modified
 	contactSim.friction = b2MixFrictionFor(world, shapeIdA, shapeIdB);
 	contactSim.restitution = b2MixRestitutionFor(world, shapeIdA, shapeIdB);
 
-	let rollingA = shapes[shapeIdA].material.rollingResistance;
-	let rollingB = shapes[shapeIdB].material.rollingResistance;
+	let rollingA = load<f32>(shapeA + SHAPE_ROLLINGRESISTANCE);
+	let rollingB = load<f32>(shapeB + SHAPE_ROLLINGRESISTANCE);
 	if (rollingA > 0.0 || rollingB > 0.0) {
 		let radiusA = b2GetShapeRadius(shapes[shapeIdA]);
 		let radiusB = b2GetShapeRadius(shapes[shapeIdB]);
@@ -686,7 +721,7 @@ export function b2UpdateContact(
 		contactSim.rollingResistance = 0.0;
 	}
 
-	contactSim.tangentSpeed = shapes[shapeIdA].material.tangentSpeed + shapes[shapeIdB].material.tangentSpeed;
+	contactSim.tangentSpeed = load<f32>(shapeA + SHAPE_TANGENTSPEED) + load<f32>(shapeB + SHAPE_TANGENTSPEED);
 
 	let pointCount = contactSim.manifold.pointCount;
 	let touching = pointCount > 0;
@@ -718,14 +753,14 @@ export function b2UpdateContact(
 		}
 	}
 
-	if (touching && (shapes[shapeIdA].enableHitEvents || shapes[shapeIdB].enableHitEvents)) {
+	if (touching && (load<bool>(shapeA + SHAPE_ENABLEHITEVENTS) || load<bool>(shapeB + SHAPE_ENABLEHITEVENTS))) {
 		contactSim.simFlags |= b2_simEnableHitEvent;
 	} else {
 		contactSim.simFlags &= ~b2_simEnableHitEvent;
 	}
 
 	if (pointCount > 0) {
-		contactSim.manifold.rollingImpulse = oldManifold.rollingImpulse;
+		contactSim.manifold.rollingImpulse = oldRollingImpulse;
 
 		// Match old contact ids to new contact ids and copy the
 		// stored impulses to warm start the solver.
@@ -736,6 +771,7 @@ export function b2UpdateContact(
 			mp2.anchorA = b2Sub(mp2.anchorA, centerOffsetA);
 			mp2.anchorB = b2Sub(mp2.anchorB, centerOffsetB);
 
+			// The pre solve callback may have written these
 			mp2.normalImpulse = 0.0;
 			mp2.tangentImpulse = 0.0;
 			mp2.totalNormalImpulse = 0.0;
@@ -743,17 +779,14 @@ export function b2UpdateContact(
 			mp2.persisted = false;
 
 			let id2 = mp2.id;
-
-			for (let j = 0; j < oldManifold.pointCount; ++j) {
-				ref mp1 = oldManifold.points[j];
-
-				if (mp1.id == id2) {
-					mp2.normalImpulse = mp1.normalImpulse;
-					mp2.tangentImpulse = mp1.tangentImpulse;
-					mp2.persisted = true;
-
-					break;
-				}
+			if (oldPointCount > 0 && oldId1 == id2) {
+				mp2.normalImpulse = oldNormalImpulse1;
+				mp2.tangentImpulse = oldTangentImpulse1;
+				mp2.persisted = true;
+			} else if (oldPointCount > 1 && oldId2 == id2) {
+				mp2.normalImpulse = oldNormalImpulse2;
+				mp2.tangentImpulse = oldTangentImpulse2;
+				mp2.persisted = true;
 			}
 		}
 	}

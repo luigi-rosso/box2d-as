@@ -16,9 +16,12 @@ static void silentLog( const char* m )
 	(void)m;
 }
 
+#define CROWD_BODIES 96
+#define CROWD_JOINTS 120
+
 static b2WorldId worldId;
 static b2BodyId bodies[9];
-static b2JointId joints[16];
+static b2JointId joints[CROWD_JOINTS];
 static int jointCount;
 
 static void vvec( b2Vec2 v )
@@ -70,6 +73,22 @@ static void emitSims( const char* tag )
 static void addJoint( b2JointId id )
 {
 	joints[jointCount++] = id;
+}
+
+static void randomVelocities( void )
+{
+	b2World* world = b2GetWorldFromId( worldId );
+	b2SolverSet* set = world->solverSets.data + b2_awakeSet;
+	vseed( 7 );
+	for ( int i = 0; i < set->bodyStates.count; ++i )
+	{
+		b2BodyState* s = set->bodyStates.data + i;
+		float vx = vrandf( -2.0f, 2.0f );
+		float vy = vrandf( -2.0f, 2.0f );
+		float w = vrandf( -3.0f, 3.0f );
+		s->linearVelocity = (b2Vec2){ vx, vy };
+		s->angularVelocity = w;
+	}
 }
 
 static void build( void )
@@ -250,18 +269,59 @@ static void build( void )
 		addJoint( b2CreateFilterJoint( worldId, &f ) );
 	}
 
-	b2World* world = b2GetWorldFromId( worldId );
-	b2SolverSet* set = world->solverSets.data + b2_awakeSet;
-	vseed( 7 );
-	for ( int i = 0; i < set->bodyStates.count; ++i )
+	randomVelocities();
+}
+
+static void buildCrowd( void )
+{
+	b2WorldDef wd = b2DefaultWorldDef();
+	worldId = b2CreateWorld( &wd );
+	jointCount = 0;
+
+	vseed( 11 );
+	b2BodyId crowd[CROWD_BODIES];
+	b2ShapeDef sd = b2DefaultShapeDef();
+	b2Polygon box = b2MakeBox( 0.4f, 0.2f );
+	for ( int i = 0; i < CROWD_BODIES; ++i )
 	{
-		b2BodyState* s = set->bodyStates.data + i;
-		float vx = vrandf( -2.0f, 2.0f );
-		float vy = vrandf( -2.0f, 2.0f );
-		float w = vrandf( -3.0f, 3.0f );
-		s->linearVelocity = (b2Vec2){ vx, vy };
-		s->angularVelocity = w;
+		b2BodyDef bd = b2DefaultBodyDef();
+		bd.type = i == 0 ? b2_staticBody : i == 1 ? b2_kinematicBody : b2_dynamicBody;
+		bd.position.x = vrandf( -20.0f, 20.0f );
+		bd.position.y = vrandf( -20.0f, 20.0f );
+		bd.rotation = b2MakeRot( vrandf( -3.0f, 3.0f ) );
+		bd.motionLocks.angularZ = vrandint( 0, 5 ) == 0;
+		crowd[i] = b2CreateBody( worldId, &bd );
+		b2CreatePolygonShape( crowd[i], &sd, &box );
 	}
+
+	for ( int i = 0; i < CROWD_JOINTS; ++i )
+	{
+		b2RevoluteJointDef r = b2DefaultRevoluteJointDef();
+		r.base.bodyIdA = crowd[vrandint( 0, CROWD_BODIES / 2 )];
+		r.base.bodyIdB = crowd[vrandint( CROWD_BODIES / 2, CROWD_BODIES )];
+		r.base.localFrameA.p.x = vrandf( -0.5f, 0.5f );
+		r.base.localFrameA.p.y = vrandf( -0.5f, 0.5f );
+		r.base.localFrameA.q = b2MakeRot( vrandf( -3.0f, 3.0f ) );
+		r.base.localFrameB.p.x = vrandf( -0.5f, 0.5f );
+		r.base.localFrameB.p.y = vrandf( -0.5f, 0.5f );
+		r.base.localFrameB.q = b2MakeRot( vrandf( -3.0f, 3.0f ) );
+		r.targetAngle = vrandf( -3.0f, 3.0f );
+		r.enableSpring = vrandint( 0, 2 ) == 0;
+		r.hertz = vrandf( 0.5f, 5.0f );
+		r.dampingRatio = vrandf( 0.0f, 2.0f );
+		r.enableLimit = vrandint( 0, 2 ) == 0;
+		r.lowerAngle = vrandf( -3.0f, 0.0f );
+		r.upperAngle = vrandf( 0.0f, 3.0f );
+		r.enableMotor = vrandint( 0, 2 ) == 0;
+		r.maxMotorTorque = vrandf( 0.0f, 5.0f );
+		r.motorSpeed = vrandf( -3.0f, 3.0f );
+		if ( vrandint( 0, 30 ) == 0 )
+		{
+			r.base.forceThreshold = 0.0f;
+		}
+		addJoint( b2CreateRevoluteJoint( worldId, &r ) );
+	}
+	randomVelocities();
 }
 
 static void stepJoints( bool warmStarting )
@@ -599,5 +659,12 @@ int main( void )
 	vi32( world->joints.count );
 	vi32( b2GetIdCount( &world->jointIdPool ) );
 	vend();
+
+	buildCrowd();
+	stepJoints( true );
+	emitApi();
+	stepJoints( true );
+	stepJoints( false );
+	emitApi();
 	return 0;
 }

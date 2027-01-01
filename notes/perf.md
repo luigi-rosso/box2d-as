@@ -421,6 +421,25 @@ to 3290. Smash on V8: collide 0.960 to 0.878, step 2.57 to 2.47 ms. With 1 and 2
 - **No per step hashing or growth in the pair stage**: v3.2 has no move buffer (moved flags live in the tree), the
   pair set is hashed once per created or destroyed contact as in C, and every pair buffer grows only.
 
+## The collide pass on AOT
+
+Collide over native in cycles, before and after: smash 1.50 to 1.38x, tumbler 1.49 to 1.28x, spinner 1.46 to 1.27x
+(3 interleaved rounds, on a busy machine). Kept:
+
+- **Boxes on four lanes** (`b2FindPolygonEdges4`), capsules and segments against boxes included, and one inlined clip.
+- **No manifold copies in `b2UpdateContact`**: it keeps the ids and impulses the match reads, and reads the materials by
+  address, where a view checks its bounds on every read.
+
+Running a stage twice in both builds splits what was left before the materials change: the narrow phase, the contact
+update and the per contact setup were all still over native, the setup most on smash.
+
+Tried and not kept:
+
+- **Loading a shape's body only when it is asleep, and the shape's flags ahead of its geometry**: 2 to 3% fewer collide
+  instructions, no fewer cycles.
+- **Reading the shapes six contacts ahead**: 1 to 3% off collide, too little for its code.
+- **Unrolling the manifold point loops**: under 1.5% fewer collide instructions.
+
 ## What is left, and why
 
 - **V8, rain and smash 1.08 to 1.11x C**: pairs 1.12 to 1.17x C (`b2DynamicTree_Rebuild` at 1.7x C's samples:

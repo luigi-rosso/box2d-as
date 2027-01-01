@@ -309,8 +309,8 @@ Reproduce: `ROUNDS=3 bench/as/threads.sh`, on a quiet machine.
 | `bench/native`, `bench/as`, `bench/web` | native timings, rive-cli AOT and interpreter timings (`threads.sh` on parallel calls), V8 against C on wasm |
 | `notes/` | porting notes per module, the perf pass |
 
-Toolchain: release builds of rasc, its std and rive-cli from a rive master checkout at 57e98c9a11 or later, where
-`Part.stopping()` landed (`verify/toolchain.sh` takes `RIVE_TOOLCHAIN`, else looks in `~/Projects/rive-box2d-master`, then
+Toolchain: release builds of rasc, its std and rive-cli from a rive master checkout at 4555d2620c or later, where
+rasc took `--root` (`verify/toolchain.sh` takes `RIVE_TOOLCHAIN`, else looks in `~/Projects/rive-box2d-master`, then
 `~/Projects/rive-master`; `RASC`, `AS_STD`, `RIVE` and `RIVE_WAMRC` override each tool), and a wamrc for `--aot` built
 from the patched WAMR the CLI build downloads, at `packages/rive-cli/out/wamrc` in the checkout by default. A wamrc
 older than the checkout's patches runs slower or not at all.

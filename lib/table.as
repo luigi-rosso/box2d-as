@@ -159,7 +159,7 @@ export function b2AddKey(set: b2HashSet, key: u64): bool {
 		return true;
 	}
 
-	if (2 * set.count >= set.capacity) {
+	if (<u32>(2 * set.count) >= set.capacity) {
 		b2GrowTable(set);
 	}
 
