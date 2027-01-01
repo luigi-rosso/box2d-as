@@ -78,6 +78,9 @@ empty hull to test the release fallback, and the hull assert fires as it does in
   `b2MakeSimplexFromCache` (box3d-as perf_3 "GJK without calls").
 - `b2ClipPolygons` reads the reference and incident edge values out of the two polygons up front
   where C points `poly1` and `poly2` at them.
+- With SIMD, polygons of at most four vertices go through `b2FindPolygonEdges4`: both axis tests and the incident edge
+  search on all four lanes, straight from the shapes. It needs addresses, which a `ref` does not give, so the `At`
+  functions take them beside the polygons, and zero means the scalar path. `verify/as/manifold.as` covers both.
 - `b2GetLengthAndNormalize(&length, v)` binds `length` to a field of a local `b2Vec2`, since rasc
   refuses `ref` to a primitive local.
 - None of the five files allocates: the wat of the hot functions has no allocator call. rasc passes

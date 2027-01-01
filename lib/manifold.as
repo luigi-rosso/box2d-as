@@ -38,8 +38,10 @@ import {
 	b2LocalManifold,
 	b2Polygon,
 	b2Segment,
+	b2SegmentDistanceResult,
 	b2SimplexCache,
 } from "./collision";
+import { b2AddL, b2MulL, b2SubL } from "./simd";
 import { b2ComputeSegmentDistance, b2ComputeShapeDistance, b2MakeProxy, b2MakeSegmentProxy } from "./distance";
 
 @inline
@@ -51,6 +53,10 @@ function B2_MAKE_ID(A: i32, B: i32): u16 {
 // A declared local is zeroed on every call, and only the first count entries are read.
 const B2_WORKER_POLYGONS: i32 = 3;
 @parallel.shared const b2_workerPolygons = new StaticArray<b2Polygon>(B2_WORKER_POLYGONS * B2_MAX_WORKERS);
+
+@inline function b2WorkerPolygonAddress(workerIndex: i32, index: i32): usize {
+	return changetype<usize>(b2_workerPolygons) + <usize>(B2_WORKER_POLYGONS * workerIndex + index) * sizeof<b2Polygon>();
+}
 
 // C returns the polygon; here it fills the worker's, so a call skips zeroing and returning 36 values
 function b2MakeCapsule(p1: b2Vec2, p2: b2Vec2, radius: f32, workerIndex: i32): void {
@@ -479,19 +485,19 @@ export function b2CollideSegmentAndCapsule(segmentA: b2Segment, capsuleB: b2Caps
 
 /// Compute the contact manifold between a polygon and capsule
 @inline export function b2CollidePolygonAndCapsule(polygonA: ref b2Polygon, capsuleB: b2Capsule, xf: b2Transform): b2LocalManifold {
-	return b2CollidePolygonAndCapsuleAt(polygonA, capsuleB, xf, 0);
+	return b2CollidePolygonAndCapsuleAt(polygonA, capsuleB, xf, 0, 0);
 }
 
 // The At variants build C's stack polygons in workerIndex's set, so workers collide at once
-export function b2CollidePolygonAndCapsuleAt(polygonA: ref b2Polygon, capsuleB: b2Capsule, xf: b2Transform, workerIndex: i32): b2LocalManifold {
+export function b2CollidePolygonAndCapsuleAt(polygonA: ref b2Polygon, capsuleB: b2Capsule, xf: b2Transform, workerIndex: i32, a: usize): b2LocalManifold {
 	b2MakeCapsule(capsuleB.center1, capsuleB.center2, capsuleB.radius, workerIndex);
-	return b2CollidePolygonsAt(polygonA, b2_workerPolygons[B2_WORKER_POLYGONS * workerIndex], xf, workerIndex);
+	return b2CollidePolygonsAt(polygonA, b2_workerPolygons[B2_WORKER_POLYGONS * workerIndex], xf, workerIndex, a, b2WorkerPolygonAddress(workerIndex, 0));
 }
 
 // Polygon clipper used to compute contact points when there are potentially two contact points.
 // C points poly1 and poly2 at the reference and incident polygons; the values they feed are read
 // out up front instead.
-function b2ClipPolygons(polyA: ref b2Polygon, polyB: ref b2Polygon, edgeA: i32, edgeB: i32, flip: bool): b2LocalManifold {
+@inline function b2ClipPolygons(polyA: ref b2Polygon, polyB: ref b2Polygon, edgeA: i32, edgeB: i32, flip: bool): b2LocalManifold {
 	let manifold: b2LocalManifold;
 
 	// reference polygon
@@ -654,40 +660,25 @@ function b2FindMaxSeparation(poly1: ref b2Polygon, poly2: ref b2Polygon): b2MaxS
 	return result;
 }
 
-// Due to speculation, every polygon is rounded
-// Algorithm:
-//
-// compute edge separation using the separating axis test (SAT)
-// if (separation > speculation_distance)
-//   return
-// find reference and incident edge
-// if separation >= 0.1f * B2_LINEAR_SLOP
-//   compute closest points between reference and incident edge
-//   if vertices are closest
-//      single vertex-vertex contact
-//   else
-//      clip edges
-//   end
-// else
-//   clip edges
-// end
-
-/// Compute the contact manifold between two polygons
-@inline export function b2CollidePolygons(polygonA: ref b2Polygon, polygonB: ref b2Polygon, xf: b2Transform): b2LocalManifold {
-	return b2CollidePolygonsAt(polygonA, polygonB, xf, 0);
+// The axis test and incident edge search of b2CollidePolygons. edgeA is below zero when the polygons are apart.
+struct b2PolygonEdges {
+	edgeA: i32 = 0;
+	edgeB: i32 = 0;
+	flip: bool = false;
+	separationA: f32 = 0;
+	separationB: f32 = 0;
 }
 
-export function b2CollidePolygonsAt(polygonA: ref b2Polygon, polygonB: ref b2Polygon, xf: b2Transform, workerIndex: i32): b2LocalManifold {
+function b2FindPolygonEdges(
+	polygonA: ref b2Polygon,
+	polygonB: ref b2Polygon,
+	localPolyA: ref b2Polygon,
+	localPolyB: ref b2Polygon,
+	xfs: b2Transform,
+	maxSeparation: f32,
+): b2PolygonEdges {
+	let edges: b2PolygonEdges;
 	let origin = polygonA.vertices[0];
-	let linearSlop = B2_LINEAR_SLOP();
-	let speculativeDistance = B2_SPECULATIVE_DISTANCE();
-
-	// Shift to the origin in frame A for round-off, a pure translation in A's frame
-	let xfs = b2Transform(b2Sub(xf.p, origin), xf.q);
-
-	ref localPolyA = b2_workerPolygons[B2_WORKER_POLYGONS * workerIndex + 1];
-	localPolyA.count = polygonA.count;
-	localPolyA.radius = polygonA.radius;
 	localPolyA.vertices[0] = b2Vec2_zero;
 	localPolyA.normals[0] = polygonA.normals[0];
 	for (let i = 1; i < localPolyA.count; ++i) {
@@ -696,30 +687,25 @@ export function b2CollidePolygonsAt(polygonA: ref b2Polygon, polygonB: ref b2Pol
 	}
 
 	// Put polyB in polyA's frame to reduce round-off error
-	ref localPolyB = b2_workerPolygons[B2_WORKER_POLYGONS * workerIndex + 2];
-	localPolyB.count = polygonB.count;
-	localPolyB.radius = polygonB.radius;
 	for (let i = 0; i < localPolyB.count; ++i) {
 		localPolyB.vertices[i] = b2TransformPoint(xfs, polygonB.vertices[i]);
 		localPolyB.normals[i] = b2RotateVector(xfs.q, polygonB.normals[i]);
 	}
 
-	let radius = localPolyA.radius + localPolyB.radius;
-
 	let maxSeparationA = b2FindMaxSeparation(localPolyA, localPolyB);
 	let edgeA = maxSeparationA.edgeIndex;
 	let separationA = maxSeparationA.separation;
-	if (separationA > speculativeDistance + radius) {
-		let empty: b2LocalManifold;
-		return empty;
+	if (separationA > maxSeparation) {
+		edges.edgeA = -1;
+		return edges;
 	}
 
 	let maxSeparationB = b2FindMaxSeparation(localPolyB, localPolyA);
 	let edgeB = maxSeparationB.edgeIndex;
 	let separationB = maxSeparationB.separation;
-	if (separationB > speculativeDistance + radius) {
-		let empty: b2LocalManifold;
-		return empty;
+	if (separationB > maxSeparation) {
+		edges.edgeA = -1;
+		return edges;
 	}
 
 	// Find incident edge
@@ -758,11 +744,197 @@ export function b2CollidePolygonsAt(polygonA: ref b2Polygon, polygonB: ref b2Pol
 		}
 	}
 
+	edges.edgeA = edgeA;
+	edges.edgeB = edgeB;
+	edges.flip = flip;
+	edges.separationA = separationA;
+	edges.separationB = separationB;
+	return edges;
+}
+
+@inline function b2FillLanes<T>(a: T, mask: T): T {
+	return v128.bitselect(a, v128.shuffle<f32>(a, a, 0, 0, 0, 0), mask);
+}
+
+@inline function b2MaxLanes<T>(a: T): T {
+	let b = f32x4.pmax(a, v128.shuffle<f32>(a, a, 2, 3, 0, 1));
+	return f32x4.pmax(b, v128.shuffle<f32>(b, b, 1, 0, 3, 2));
+}
+
+@inline function b2MinLanes<T>(a: T): T {
+	let b = f32x4.pmin(a, v128.shuffle<f32>(a, a, 2, 3, 0, 1));
+	return f32x4.pmin(b, v128.shuffle<f32>(b, b, 1, 0, 3, 2));
+}
+
+// The lowest lane of a that equals b
+@inline function b2FirstLane<T>(a: T, b: T): i32 {
+	return ctz<i32>(i32x4.bitmask(f32x4.eq(a, b)) | 16);
+}
+
+// The deepest point for each normal
+@inline function b2DeepestPoints<T>(nx: T, ny: T, vx: T, vy: T, px: T, py: T): T {
+	let s0 = b2SeparationsOf<T>(nx, ny, vx, vy, v128.shuffle<f32>(px, px, 0, 0, 0, 0), v128.shuffle<f32>(py, py, 0, 0, 0, 0));
+	let s1 = b2SeparationsOf<T>(nx, ny, vx, vy, v128.shuffle<f32>(px, px, 1, 1, 1, 1), v128.shuffle<f32>(py, py, 1, 1, 1, 1));
+	let s2 = b2SeparationsOf<T>(nx, ny, vx, vy, v128.shuffle<f32>(px, px, 2, 2, 2, 2), v128.shuffle<f32>(py, py, 2, 2, 2, 2));
+	let s3 = b2SeparationsOf<T>(nx, ny, vx, vy, v128.shuffle<f32>(px, px, 3, 3, 3, 3), v128.shuffle<f32>(py, py, 3, 3, 3, 3));
+	return f32x4.pmin(f32x4.pmin(s0, s1), f32x4.pmin(s2, s3));
+}
+
+@inline function b2SeparationsOf<T>(nx: T, ny: T, vx: T, vy: T, px: T, py: T): T {
+	return b2AddL(b2MulL(nx, b2SubL(px, vx)), b2MulL(ny, b2SubL(py, vy)));
+}
+
+@inline function b2StorePairs<T>(p: usize, x: T, y: T): void {
+	v128.store(p, v128.shuffle<f32>(x, y, 0, 4, 1, 5));
+	v128.store(p + 16, v128.shuffle<f32>(x, y, 2, 6, 3, 7));
+}
+
+// Four lanes read from 4 - count hold a mask of the first count lanes
+@parallel.shared const b2_countMasks: StaticArray<i32> = [-1, -1, -1, -1, 0, 0, 0, 0];
+
+// b2FindPolygonEdges for polygons of at most four vertices, all four axes at once
+function b2FindPolygonEdges4(a: usize, b: usize, localA: usize, localB: usize, countA: i32, countB: i32, xfs: b2Transform, maxSeparation: f32): b2PolygonEdges {
+	const NORMALS = offsetof<b2Polygon>("normals");
+	let edges: b2PolygonEdges;
+
+	let masks = changetype<usize>(b2_countMasks);
+	let maskA = v128.load(masks + (<usize>(4 - countA) << 2));
+	let maskB = v128.load(masks + (<usize>(4 - countB) << 2));
+
+	// Lanes past the count repeat the first vertex, so they change no minimum
+	let lo = v128.load(a);
+	let hi = v128.load(a + 16);
+	let x = v128.shuffle<f32>(lo, hi, 0, 2, 4, 6);
+	let y = v128.shuffle<f32>(lo, hi, 1, 3, 5, 7);
+	let ax = b2FillLanes<v128>(b2SubL(x, v128.shuffle<f32>(x, x, 0, 0, 0, 0)), maskA);
+	let ay = b2FillLanes<v128>(b2SubL(y, v128.shuffle<f32>(y, y, 0, 0, 0, 0)), maskA);
+	let nlo = v128.load(a + NORMALS);
+	let nhi = v128.load(a + NORMALS + 16);
+	let anx = v128.shuffle<f32>(nlo, nhi, 0, 2, 4, 6);
+	let any = v128.shuffle<f32>(nlo, nhi, 1, 3, 5, 7);
+
+	let c = f32x4.splat(xfs.q.c);
+	let s = f32x4.splat(xfs.q.s);
+	lo = v128.load(b);
+	hi = v128.load(b + 16);
+	x = v128.shuffle<f32>(lo, hi, 0, 2, 4, 6);
+	y = v128.shuffle<f32>(lo, hi, 1, 3, 5, 7);
+	let bx = b2FillLanes<v128>(b2AddL(b2SubL(b2MulL(c, x), b2MulL(s, y)), f32x4.splat(xfs.p.x)), maskB);
+	let by = b2FillLanes<v128>(b2AddL(b2AddL(b2MulL(s, x), b2MulL(c, y)), f32x4.splat(xfs.p.y)), maskB);
+	nlo = v128.load(b + NORMALS);
+	nhi = v128.load(b + NORMALS + 16);
+	x = v128.shuffle<f32>(nlo, nhi, 0, 2, 4, 6);
+	y = v128.shuffle<f32>(nlo, nhi, 1, 3, 5, 7);
+	let bnx = b2SubL(b2MulL(c, x), b2MulL(s, y));
+	let bny = b2AddL(b2MulL(s, x), b2MulL(c, y));
+
+	let lowest = f32x4.splat(-FLT_MAX);
+	let separationsA = v128.bitselect(b2DeepestPoints<v128>(anx, any, ax, ay, bx, by), lowest, maskA);
+	let bestA = b2MaxLanes<v128>(separationsA);
+	let separationA = f32x4.extract_lane(bestA, 0);
+	if (separationA > maxSeparation) {
+		edges.edgeA = -1;
+		return edges;
+	}
+	let separationsB = v128.bitselect(b2DeepestPoints<v128>(bnx, bny, bx, by, ax, ay), lowest, maskB);
+	let bestB = b2MaxLanes<v128>(separationsB);
+	let separationB = f32x4.extract_lane(bestB, 0);
+	if (separationB > maxSeparation) {
+		edges.edgeA = -1;
+		return edges;
+	}
+
+	b2StorePairs<v128>(localA, ax, ay);
+	b2StorePairs<v128>(localA + NORMALS, anx, any);
+	b2StorePairs<v128>(localB, bx, by);
+	b2StorePairs<v128>(localB + NORMALS, bnx, bny);
+
+	// Find incident edge
+	let highest = f32x4.splat(FLT_MAX);
+	if (separationA >= separationB) {
+		let edge = b2FirstLane<v128>(separationsA, bestA);
+		let n = localA + NORMALS + (<usize>edge << 3);
+		let dots = b2AddL(b2MulL(f32x4.splat(load<f32>(n)), bnx), b2MulL(f32x4.splat(load<f32>(n + 4)), bny));
+		dots = v128.bitselect(dots, highest, maskB);
+		edges.edgeA = edge;
+		edges.edgeB = b2FirstLane<v128>(dots, b2MinLanes<v128>(dots));
+	} else {
+		let edge = b2FirstLane<v128>(separationsB, bestB);
+		let n = localB + NORMALS + (<usize>edge << 3);
+		let dots = b2AddL(b2MulL(f32x4.splat(load<f32>(n)), anx), b2MulL(f32x4.splat(load<f32>(n + 4)), any));
+		dots = v128.bitselect(dots, highest, maskA);
+		edges.edgeA = b2FirstLane<v128>(dots, b2MinLanes<v128>(dots));
+		edges.edgeB = edge;
+		edges.flip = true;
+	}
+	edges.separationA = separationA;
+	edges.separationB = separationB;
+	return edges;
+}
+
+// Due to speculation, every polygon is rounded
+// Algorithm:
+//
+// compute edge separation using the separating axis test (SAT)
+// if (separation > speculation_distance)
+//   return
+// find reference and incident edge
+// if separation >= 0.1f * B2_LINEAR_SLOP
+//   compute closest points between reference and incident edge
+//   if vertices are closest
+//      single vertex-vertex contact
+//   else
+//      clip edges
+//   end
+// else
+//   clip edges
+// end
+
+/// Compute the contact manifold between two polygons
+@inline export function b2CollidePolygons(polygonA: ref b2Polygon, polygonB: ref b2Polygon, xf: b2Transform): b2LocalManifold {
+	return b2CollidePolygonsAt(polygonA, polygonB, xf, 0, 0, 0);
+}
+
+// a and b are the addresses of the two polygons, or zero where the caller has none
+export function b2CollidePolygonsAt(polygonA: ref b2Polygon, polygonB: ref b2Polygon, xf: b2Transform, workerIndex: i32, a: usize, b: usize): b2LocalManifold {
+	let origin = polygonA.vertices[0];
+	let linearSlop = B2_LINEAR_SLOP();
+	let speculativeDistance = B2_SPECULATIVE_DISTANCE();
+
+	// Shift to the origin in frame A for round-off, a pure translation in A's frame
+	let xfs = b2Transform(b2Sub(xf.p, origin), xf.q);
+
+	ref localPolyA = b2_workerPolygons[B2_WORKER_POLYGONS * workerIndex + 1];
+	localPolyA.count = polygonA.count;
+	localPolyA.radius = polygonA.radius;
+	ref localPolyB = b2_workerPolygons[B2_WORKER_POLYGONS * workerIndex + 2];
+	localPolyB.count = polygonB.count;
+	localPolyB.radius = polygonB.radius;
+	let radius = localPolyA.radius + localPolyB.radius;
+
+	let edges: b2PolygonEdges;
+	if (ASC_FEATURE_SIMD && a != 0 && b != 0 && polygonA.count <= 4 && polygonB.count <= 4) {
+		let localA = b2WorkerPolygonAddress(workerIndex, 1);
+		edges = b2FindPolygonEdges4(a, b, localA, localA + sizeof<b2Polygon>(), polygonA.count, polygonB.count, xfs, speculativeDistance + radius);
+	} else {
+		edges = b2FindPolygonEdges(polygonA, polygonB, localPolyA, localPolyB, xfs, speculativeDistance + radius);
+	}
 	let manifold: b2LocalManifold;
+	if (edges.edgeA < 0) {
+		return manifold;
+	}
+	let edgeA = edges.edgeA;
+	let edgeB = edges.edgeB;
+	let flip = edges.flip;
+	let separationA = edges.separationA;
+	let separationB = edges.separationB;
 
 	// Using slop here to ensure vertex-vertex normal vectors can be safely normalized
 	// todo this means edge clipping needs to handle slightly non-overlapping edges.
-	if (separationA > 0.1 * linearSlop || separationB > 0.1 * linearSlop) {
+	let disjoint = separationA > 0.1 * linearSlop || separationB > 0.1 * linearSlop;
+	let result: b2SegmentDistanceResult;
+	let distance: f32 = 0;
+	if (disjoint) {
 		// Edges are disjoint. Find closest points between reference edge and incident edge
 		// Reference edge on polygon A
 		let i11 = edgeA;
@@ -775,19 +947,20 @@ export function b2CollidePolygonsAt(polygonA: ref b2Polygon, polygonB: ref b2Pol
 		let v21 = localPolyB.vertices[i21];
 		let v22 = localPolyB.vertices[i22];
 
-		let result = b2ComputeSegmentDistance(v11, v12, v21, v22);
+		result = b2ComputeSegmentDistance(v11, v12, v21, v22);
 		if (B2_ASSERT_ENABLED) B2_ASSERT(result.distanceSquared > 0.0);
-		let distance = Mathf.sqrt(result.distanceSquared);
-		let separation = distance - radius;
+		distance = Mathf.sqrt(result.distanceSquared);
 
 		if (distance - radius > speculativeDistance) {
 			// This can happen in the vertex-vertex case
 			return manifold;
 		}
+	}
 
-		// Attempt to clip edges
-		manifold = b2ClipPolygons(localPolyA, localPolyB, edgeA, edgeB, flip);
+	manifold = b2ClipPolygons(localPolyA, localPolyB, edgeA, edgeB, flip);
 
+	if (disjoint) {
+		let separation = distance - radius;
 		let minSeparation = FLT_MAX;
 		for (let i = 0; i < manifold.pointCount; ++i) {
 			minSeparation = b2MinFloat(minSeparation, manifold.points[i].separation);
@@ -795,6 +968,16 @@ export function b2CollidePolygonsAt(polygonA: ref b2Polygon, polygonB: ref b2Pol
 
 		// Does vertex-vertex have substantially larger separation?
 		if (separation + 0.1 * linearSlop < minSeparation) {
+			let i11 = edgeA;
+			let i12 = edgeA + 1 < localPolyA.count ? edgeA + 1 : 0;
+			let i21 = edgeB;
+			let i22 = edgeB + 1 < localPolyB.count ? edgeB + 1 : 0;
+
+			let v11 = localPolyA.vertices[i11];
+			let v12 = localPolyA.vertices[i12];
+			let v21 = localPolyB.vertices[i21];
+			let v22 = localPolyB.vertices[i22];
+
 			if (result.fraction1 == 0.0 && result.fraction2 == 0.0) {
 				// v11 - v21
 				let normal = b2Sub(v21, v11);
@@ -857,9 +1040,6 @@ export function b2CollidePolygonsAt(polygonA: ref b2Polygon, polygonB: ref b2Pol
 				manifold.pointCount = 1;
 			}
 		}
-	} else {
-		// Polygons overlap
-		manifold = b2ClipPolygons(localPolyA, localPolyB, edgeA, edgeB, flip);
 	}
 
 	// Undo the origin shift so points are in frame A
@@ -878,12 +1058,12 @@ export function b2CollideSegmentAndCircle(segmentA: b2Segment, circleB: b2Circle
 
 /// Compute the contact manifold between a segment and a polygon
 @inline export function b2CollideSegmentAndPolygon(segmentA: b2Segment, polygonB: ref b2Polygon, xf: b2Transform): b2LocalManifold {
-	return b2CollideSegmentAndPolygonAt(segmentA, polygonB, xf, 0);
+	return b2CollideSegmentAndPolygonAt(segmentA, polygonB, xf, 0, 0);
 }
 
-export function b2CollideSegmentAndPolygonAt(segmentA: b2Segment, polygonB: ref b2Polygon, xf: b2Transform, workerIndex: i32): b2LocalManifold {
+export function b2CollideSegmentAndPolygonAt(segmentA: b2Segment, polygonB: ref b2Polygon, xf: b2Transform, workerIndex: i32, b: usize): b2LocalManifold {
 	b2MakeCapsule(segmentA.point1, segmentA.point2, 0.0, workerIndex);
-	return b2CollidePolygonsAt(b2_workerPolygons[B2_WORKER_POLYGONS * workerIndex], polygonB, xf, workerIndex);
+	return b2CollidePolygonsAt(b2_workerPolygons[B2_WORKER_POLYGONS * workerIndex], polygonB, xf, workerIndex, b2WorkerPolygonAddress(workerIndex, 0), b);
 }
 
 /// Compute the contact manifold between a chain segment and a circle

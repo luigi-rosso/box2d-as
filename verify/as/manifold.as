@@ -20,7 +20,7 @@ import {
 	ringPose,
 } from "./collide";
 import { b2Add, b2InvMulTransforms, b2MakeRot, b2Sub, b2Transform, b2Vec2 } from "../../lib/math_functions";
-import { b2Capsule, b2ChainSegment, b2Circle, b2LocalManifold, b2Segment, b2SimplexCache } from "../../lib/collision";
+import { b2Capsule, b2ChainSegment, b2Circle, b2LocalManifold, b2Polygon, b2Segment, b2SimplexCache } from "../../lib/collision";
 import { b2MakeBox, b2MakeRoundedBox } from "../../lib/geometry";
 import {
 	b2CollideCapsuleAndCircle,
@@ -31,13 +31,38 @@ import {
 	b2CollideCircles,
 	b2CollidePolygonAndCapsule,
 	b2CollidePolygonAndCircle,
-	b2CollidePolygons,
+	b2CollidePolygonAndCapsuleAt,
+	b2CollidePolygonsAt,
 	b2CollideSegmentAndCapsule,
 	b2CollideSegmentAndCircle,
 	b2CollideSegmentAndPolygon,
+	b2CollideSegmentAndPolygonAt,
 } from "../../lib/manifold";
 
 export { frameBoundary } from "./common";
+
+// A step passes polygon addresses, which the public functions do not
+const inPlace = new StaticArray<b2Polygon>(2);
+
+function addressInPlace(index: i32): usize {
+	return changetype<usize>(inPlace) + <usize>index * sizeof<b2Polygon>();
+}
+
+function collidePolygonsInPlace(polygonA: ref b2Polygon, polygonB: ref b2Polygon, xf: b2Transform): b2LocalManifold {
+	inPlace[0] = polygonA;
+	inPlace[1] = polygonB;
+	return b2CollidePolygonsAt(inPlace[0], inPlace[1], xf, 0, addressInPlace(0), addressInPlace(1));
+}
+
+function collidePolygonAndCapsuleInPlace(polygonA: ref b2Polygon, capsuleB: b2Capsule, xf: b2Transform): b2LocalManifold {
+	inPlace[0] = polygonA;
+	return b2CollidePolygonAndCapsuleAt(inPlace[0], capsuleB, xf, 0, addressInPlace(0));
+}
+
+function collideSegmentAndPolygonInPlace(segmentA: b2Segment, polygonB: ref b2Polygon, xf: b2Transform): b2LocalManifold {
+	inPlace[1] = polygonB;
+	return b2CollideSegmentAndPolygonAt(segmentA, inPlace[1], xf, 0, addressInPlace(1));
+}
 
 function poseA(variant: i32): b2Transform {
 	let xf: b2Transform;
@@ -156,7 +181,7 @@ function grids(): void {
 				for (let dn = 0; dn < RING_DEPTHS; ++dn) {
 					let rn = (an + dn + wa + wb) % RING_ROTS;
 					let v = (wa + wb) % 3;
-					out("gpp", b2CollidePolygons(polyA, polyB, gridPose(v, an, dn, rn, 1.0)));
+					out("gpp", collidePolygonsInPlace(polyA, polyB, gridPose(v, an, dn, rn, 1.0)));
 					if (wa == 0) {
 						out("gsp", b2CollideSegmentAndPolygon(segmentA, polyB, gridPose(v, an, dn, rn, 0.6875)));
 					}
@@ -172,7 +197,7 @@ function grids(): void {
 		let xf: b2Transform;
 		xf.p = b2Vec2(0.0625 * <f32>(i % 8) - 0.25, 0.75 + 0.0078125 * <f32>(<i32>(i / 8)) - 0.03125);
 		xf.q = b2MakeRot(0.001953125 * <f32>((i % 5) - 2));
-		out("gbb", b2CollidePolygons(boxA, boxB, xf));
+		out("gbb", collidePolygonsInPlace(boxA, boxB, xf));
 	}
 
 	for (let v = 0; v < 4; ++v) {
@@ -242,9 +267,9 @@ function randoms(): void {
 		out("rpc", b2CollidePolygonAndCircle(polyA, circleB, xf));
 		out("rkk", b2CollideCapsules(capsuleA, capsuleB, xf));
 		out("rsk", b2CollideSegmentAndCapsule(segmentA, capsuleB, xf));
-		out("rpk", b2CollidePolygonAndCapsule(polyA, capsuleB, xf));
-		out("rpp", b2CollidePolygons(polyA, polyB, xf));
-		out("rsp", b2CollideSegmentAndPolygon(segmentA, polyB, xf));
+		out("rpk", collidePolygonAndCapsuleInPlace(polyA, capsuleB, xf));
+		out("rpp", collidePolygonsInPlace(polyA, polyB, xf));
+		out("rsp", collideSegmentAndPolygonInPlace(segmentA, polyB, xf));
 		out("rxc", b2CollideChainSegmentAndCircle(cs, circleB, xf));
 
 		// The polygon cache carries over only when the next polygon still has the cached vertices
