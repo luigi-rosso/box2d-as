@@ -14,6 +14,7 @@ import { b2SolverSet } from "../../lib/solver_set";
 import { b2TaskContext, b2World } from "../../lib/physics_world";
 import { b2ContactPrepareSpan, b2MakeSoft, b2SolverBlock, b2StepContext, b2_graphContactBlock } from "../../lib/solver";
 import {
+	B2_WIDE_CONSTRAINT_C_BYTES,
 	b2ApplyRestitution_Overflow,
 	b2ApplyRestitution_WideW4,
 	b2ContactConstraint,
@@ -68,10 +69,8 @@ function genState(): b2BodyState {
 	s.linearVelocity.x = vrandf(-5.0, 5.0);
 	s.linearVelocity.y = vrandf(-5.0, 5.0);
 	s.angularVelocity = vrandf(-5.0, 5.0);
-	s.deltaPosition.x = vrandf(-0.1, 0.1);
-	s.deltaPosition.y = vrandf(-0.1, 0.1);
-	let angle = vrandf(-0.2, 0.2);
-	s.deltaRotation = b2MakeRot(angle);
+	// A step starts with no movement, which prepare relies on
+	s.deltaRotation = b2MakeRot(0.0);
 	return s;
 }
 
@@ -181,7 +180,7 @@ function dump(phase: string): void {
 
 	for (let i = 0; i < wideTotal; ++i) {
 		vtag("wide");
-		words(changetype<usize>(wide) + <usize>i * sizeof<b2ContactConstraintWide>(), sizeof<b2ContactConstraintWide>());
+		words(changetype<usize>(wide) + <usize>i * sizeof<b2ContactConstraintWide>(), B2_WIDE_CONSTRAINT_C_BYTES);
 		vend();
 	}
 
@@ -218,7 +217,7 @@ function makeBlock(start: i32, count: i32, colorIndex: i32): b2SolverBlock {
 
 export function begin(): void {
 	vtag("sizes");
-	vi32(<i32>sizeof<b2ContactConstraintWide>());
+	vi32(<i32>B2_WIDE_CONSTRAINT_C_BYTES);
 	vi32(<i32>sizeof<b2ContactConstraint>());
 	vi32(<i32>sizeof<b2BodyState>());
 	vend();

@@ -129,7 +129,14 @@ export struct b2ContactConstraintWide {
 	relativeVelocity2: b2FloatW = b2FloatW();
 	restitutionImpulse1: b2FloatW = b2FloatW();
 	restitutionImpulse2: b2FloatW = b2FloatW();
+
+	// Not in C: each point's separation from the last position update
+	separation1: b2FloatW = b2FloatW();
+	separation2: b2FloatW = b2FloatW();
 }
+
+// The part of b2ContactConstraintWide that C has
+export const B2_WIDE_CONSTRAINT_C_BYTES = offsetof<b2ContactConstraintWide>("separation1");
 
 // Wide version of b2BodyState. The kernels hold its lanes in locals instead.
 export struct b2BodyStateW {
@@ -184,6 +191,8 @@ const CW_RELATIVEVELOCITY1 = offsetof<b2ContactConstraintWide>("relativeVelocity
 const CW_RELATIVEVELOCITY2 = offsetof<b2ContactConstraintWide>("relativeVelocity2");
 const CW_RESTITUTIONIMPULSE1 = offsetof<b2ContactConstraintWide>("restitutionImpulse1");
 const CW_RESTITUTIONIMPULSE2 = offsetof<b2ContactConstraintWide>("restitutionImpulse2");
+const CW_SEPARATION1 = offsetof<b2ContactConstraintWide>("separation1");
+const CW_SEPARATION2 = offsetof<b2ContactConstraintWide>("separation2");
 
 // The 32 byte body state is two rows of four floats: [vx vy w flags] and [dpx dpy dqc dqs]
 const BS_V = offsetof<b2BodyState>("linearVelocity");
@@ -1066,7 +1075,10 @@ export function b2GetWideContactConstraintByteCount(simdWidth: i32): i32 {
 			// separation1 = cw->baseSeparation1;
 
 			let offset = b2DotL(b2SubL(anchorBX, anchorAX), b2SubL(anchorBY, anchorAY), normalX, normalY);
-			b2StoreL<T>(cw + CW_BASESEPARATION1, b2SubL(b.c0, offset));
+			let baseSeparation = b2SubL(b.c0, offset);
+			b2StoreL<T>(cw + CW_BASESEPARATION1, baseSeparation);
+			// The bodies have not moved yet, so this is what C computes in the first push
+			b2StoreL<T>(cw + CW_SEPARATION1, b2AddL(offset, baseSeparation));
 			b2StoreL<T>(cw + CW_NORMALIMPULSE1, b2MulL(warmStartScale, b.c1));
 			b2StoreL<T>(cw + CW_TANGENTIMPULSE1, b2MulL(warmStartScale, b.c2));
 			b2StoreL<T>(cw + CW_TOTALNORMALIMPULSE1, zeroW);
@@ -1111,7 +1123,9 @@ export function b2GetWideContactConstraintByteCount(simdWidth: i32): i32 {
 			// separation2 = cw->baseSeparation2;
 
 			let offset = b2DotL(b2SubL(anchorBX, anchorAX), b2SubL(anchorBY, anchorAY), normalX, normalY);
-			b2StoreL<T>(cw + CW_BASESEPARATION2, b2SubL(b.c0, offset));
+			let baseSeparation = b2SubL(b.c0, offset);
+			b2StoreL<T>(cw + CW_BASESEPARATION2, baseSeparation);
+			b2StoreL<T>(cw + CW_SEPARATION2, b2AddL(offset, baseSeparation));
 			b2StoreL<T>(cw + CW_NORMALIMPULSE2, b2MulL(warmStartScale, b.c1));
 			b2StoreL<T>(cw + CW_TANGENTIMPULSE2, b2MulL(warmStartScale, b.c2));
 			b2StoreL<T>(cw + CW_TOTALNORMALIMPULSE2, zeroW);
@@ -1397,7 +1411,7 @@ function b2WarmStartContactsL<T>(block: b2SolverBlock, context: b2StepContext): 
 	}
 }
 
-// The separation of a point from its fixed anchors and the bodies' delta rotations, for push, solve and restitution
+// The separation of a point from its fixed anchors and the bodies' delta rotations. Solve stores it for push and restitution.
 @inline function b2SeparationL<T>(
 	c: usize,
 	anchorAX: usize,
@@ -1480,42 +1494,35 @@ function b2PushContactsL<T>(block: b2SolverBlock, context: b2StepContext): void 
 			let massScale2: T;
 			let impulseScale2: T;
 			{
-				let dA = b2GatherRowL<T>(pA1, pA2, pA3, pA4, BS_ROW1);
-				let dB = b2GatherRowL<T>(pB1, pB2, pB3, pB4, BS_ROW1);
-				let dpX = b2SubL(dB.c0, dA.c0);
-				let dpY = b2SubL(dB.c1, dA.c1);
+				let s = b2LoadL<T>(c + CW_SEPARATION1);
 
-				{
-					let s = b2SeparationL<T>(c, CW_ANCHORA1X, CW_ANCHORB1X, CW_BASESEPARATION1, dpX, dpY, dA.c2, dA.c3, dB.c2, dB.c3, normalX, normalY);
+				// Apply speculative bias if separation is greater than zero, otherwise apply soft constraint bias
+				// The contactSpeed is meant to limit stiffness, not increase it.
+				let separated = b2GreaterThanL(s, zeroW);
 
-					// Apply speculative bias if separation is greater than zero, otherwise apply soft constraint bias
-					// The contactSpeed is meant to limit stiffness, not increase it.
-					let separated = b2GreaterThanL(s, zeroW);
+				// Speculative bias - positive
+				let specBias = b2MulL(s, b2SplatL<T>(invHValue));
 
-					// Speculative bias - positive
-					let specBias = b2MulL(s, b2SplatL<T>(invHValue));
+				// Overlap bias - negative when overlapped
+				let overlapBias = b2MaxL(b2MulL(biasRate, s), b2SplatL<T>(contactSpeedValue));
 
-					// Overlap bias - negative when overlapped
-					let overlapBias = b2MaxL(b2MulL(biasRate, s), b2SplatL<T>(contactSpeedValue));
+				// velocity bias = s > 0 ? spec : overlap
+				velocityBias1 = b2BlendL(overlapBias, specBias, separated);
 
-					// velocity bias = s > 0 ? spec : overlap
-					velocityBias1 = b2BlendL(overlapBias, specBias, separated);
+				massScale1 = b2BlendL(massScale, oneW, separated);
+				impulseScale1 = b2BlendL(impulseScale, zeroW, separated);
+			}
 
-					massScale1 = b2BlendL(massScale, oneW, separated);
-					impulseScale1 = b2BlendL(impulseScale, zeroW, separated);
-				}
+			{
+				let s = b2LoadL<T>(c + CW_SEPARATION2);
 
-				{
-					let s = b2SeparationL<T>(c, CW_ANCHORA2X, CW_ANCHORB2X, CW_BASESEPARATION2, dpX, dpY, dA.c2, dA.c3, dB.c2, dB.c3, normalX, normalY);
+				let separated = b2GreaterThanL(s, zeroW);
+				let specBias = b2MulL(s, b2SplatL<T>(invHValue));
+				let overlapBias = b2MaxL(b2MulL(biasRate, s), b2SplatL<T>(contactSpeedValue));
+				velocityBias2 = b2BlendL(overlapBias, specBias, separated);
 
-					let separated = b2GreaterThanL(s, zeroW);
-					let specBias = b2MulL(s, b2SplatL<T>(invHValue));
-					let overlapBias = b2MaxL(b2MulL(biasRate, s), b2SplatL<T>(contactSpeedValue));
-					velocityBias2 = b2BlendL(overlapBias, specBias, separated);
-
-					massScale2 = b2BlendL(massScale, oneW, separated);
-					impulseScale2 = b2BlendL(impulseScale, zeroW, separated);
-				}
+				massScale2 = b2BlendL(massScale, oneW, separated);
+				impulseScale2 = b2BlendL(impulseScale, zeroW, separated);
 			}
 
 			let rnA1 = b2CrossL(b2LoadL<T>(c + CW_ANCHORA1X), b2LoadL<T>(c + CW_ANCHORA1Y), normalX, normalY);
@@ -1622,6 +1629,7 @@ function b2SolveContactsL<T>(block: b2SolverBlock, context: b2StepContext): void
 
 				{
 					let s = b2SeparationL<T>(c, CW_ANCHORA1X, CW_ANCHORB1X, CW_BASESEPARATION1, dpX, dpY, dA.c2, dA.c3, dB.c2, dB.c3, normalX, normalY);
+					b2StoreL<T>(c + CW_SEPARATION1, s);
 
 					// Speculative bias, positive if separated and zero if overlapped
 					velocityBias1 = b2MaxL(zeroW, b2MulL(s, b2SplatL<T>(invHValue)));
@@ -1629,6 +1637,7 @@ function b2SolveContactsL<T>(block: b2SolverBlock, context: b2StepContext): void
 
 				{
 					let s = b2SeparationL<T>(c, CW_ANCHORA2X, CW_ANCHORB2X, CW_BASESEPARATION2, dpX, dpY, dA.c2, dA.c3, dB.c2, dB.c3, normalX, normalY);
+					b2StoreL<T>(c + CW_SEPARATION2, s);
 
 					velocityBias2 = b2MaxL(zeroW, b2MulL(s, b2SplatL<T>(invHValue)));
 				}
@@ -1863,16 +1872,8 @@ function b2ApplyRestitutionL<T>(block: b2SolverBlock, context: b2StepContext): v
 			let negRestitutionThreshold = b2SplatL<T>(negRestitutionThresholdValue);
 			let invH = b2SplatL<T>(invHValue);
 
-			let s1: T;
-			let s2: T;
-			{
-				let dA = b2GatherRowL<T>(pA1, pA2, pA3, pA4, BS_ROW1);
-				let dB = b2GatherRowL<T>(pB1, pB2, pB3, pB4, BS_ROW1);
-				let dpX = b2SubL(dB.c0, dA.c0);
-				let dpY = b2SubL(dB.c1, dA.c1);
-				s1 = b2SeparationL<T>(c, CW_ANCHORA1X, CW_ANCHORB1X, CW_BASESEPARATION1, dpX, dpY, dA.c2, dA.c3, dB.c2, dB.c3, normalX, normalY);
-				s2 = b2SeparationL<T>(c, CW_ANCHORA2X, CW_ANCHORB2X, CW_BASESEPARATION2, dpX, dpY, dA.c2, dA.c3, dB.c2, dB.c3, normalX, normalY);
-			}
+			let s1 = b2LoadL<T>(c + CW_SEPARATION1);
+			let s2 = b2LoadL<T>(c + CW_SEPARATION2);
 
 			let vAX = bA.c0;
 			let vAY = bA.c1;
