@@ -66,6 +66,8 @@ multiple of four, becomes a `b2RevoluteJointWide` when all four are revolute and
 threshold. Anything else, the tail of a color and the overflow color stay scalar. A color's joints share no
 dynamic body, so four together give the scalar bits.
 
+- Prepare reads the body sims four at a time and writes back only the masses and softness. The prepared frames and
+  spring stay in the wide joint.
 - Relax leaves the anchors, separation, mass matrix and angles for the next warm start and solve, since
   positions only move before relax.
 - Impulses live in the wide joint during the solve. `b2StoreRevoluteJointsWide` puts them back in the sims
