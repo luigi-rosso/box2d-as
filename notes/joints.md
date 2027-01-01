@@ -59,6 +59,20 @@ let sims = b2GetJointSimViewCheckType(jointId, b2_wheelJoint);
 ref joint = sims[b2GetJointLocalIndex(jointId)];
 ```
 
+## Four at a time
+
+SIMD builds solve revolute joints in fours, in `lib/joint_wide.as`. Each run of four sims in a color, from a
+multiple of four, becomes a `b2RevoluteJointWide` when all four are revolute and none has a force or torque
+threshold. Anything else, the tail of a color and the overflow color stay scalar. A color's joints share no
+dynamic body, so four together give the scalar bits.
+
+- Relax leaves the anchors, separation, mass matrix and angles for the next warm start and solve, since
+  positions only move before relax.
+- Impulses live in the wide joint during the solve. `b2StoreRevoluteJointsWide` puts them back in the sims
+  before the contacts store theirs.
+- Spans pad each color to a multiple of four and block sizes round up to one, so no block splits a wide joint.
+- The crowd in `verify/as/joints.as` mixes springs, motors, limits and thresholds over enough joints to fill them.
+
 ## Signatures others match
 
 - `b2GetJointFullId(world, b2JointId): i32`, `b2GetJointSimArray(world, jointId): Array<b2JointSim>`,

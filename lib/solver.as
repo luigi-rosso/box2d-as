@@ -90,6 +90,7 @@ import {
 	b2WarmStartJointsTask,
 	b2WarmStartJoints_Overflow,
 } from "./joint";
+import { b2RevoluteJointWide, b2StoreRevoluteJointsWide } from "./joint_wide";
 import {
 	b2ApplyRestitution_Overflow,
 	b2ApplyRestitution_Wide,
@@ -201,6 +202,7 @@ export const b2_emptyJointSims = new Array<b2JointSim>();
 export const b2_emptyBodyStates = new Array<b2BodyState>();
 export const b2_emptyBodySims = new Array<b2BodySim>();
 const b2_emptyWideConstraints = new StaticArray<b2ContactConstraintWide>(0);
+const b2_emptyWideJoints = new StaticArray<b2RevoluteJointWide>(0);
 const b2_emptyIndices = new StaticArray<i32>(0);
 
 // Context for a time step. Recreated each time step.
@@ -255,6 +257,10 @@ export class b2StepContext {
 
 	jointPrepareSpans: StaticArray<b2JointPrepareSpan> = new StaticArray<b2JointPrepareSpan>(0);
 	jointCount: i32 = 0;
+
+	// Not in C: each color's joints four at a time, from colors[i].wideJointStart
+	wideJoints: StaticArray<b2RevoluteJointWide> = b2_emptyWideJoints;
+	wideJointCount: i32 = 0;
 
 	activeColorCount: i32 = 0;
 	workerCount: i32 = 0;
@@ -1238,6 +1244,10 @@ export function b2FinishParallelFinalize(world: b2World, stepContext: b2StepCont
 	}
 }
 
+@inline function b2AlignFour(count: i32): i32 {
+	return (count + 3) & ~3;
+}
+
 struct b2BlockDim {
 	// number of items per block (except last block)
 	size: i32 = 0;
@@ -1263,7 +1273,8 @@ function b2ComputeBlockCount(itemCount: i32, minSize: i32, maxBlockCount: i32): 
 	if (itemCount <= minSize * maxBlockCount) {
 		dim.size = minSize;
 	} else {
-		dim.size = (itemCount + maxBlockCount - 1) / maxBlockCount;
+		// A multiple of four, so blocks split no wide joint
+		dim.size = b2AlignFour((itemCount + maxBlockCount - 1) / maxBlockCount);
 	}
 
 	dim.count = (itemCount + dim.size - 1) / dim.size;
@@ -1690,6 +1701,9 @@ export function b2SolverWorker(context: b2StepContext, workerIndex: i32, part: P
 
 		// Store impulses
 		b2StoreImpulses_Overflow(context);
+		if (ASC_FEATURE_SIMD) {
+			b2StoreRevoluteJointsWide(context.wideJoints, context.wideJointCount);
+		}
 
 		syncBits = b2SyncBits(contactSyncIndex, stageIndex);
 		B2_ASSERT(stages[stageIndex].type == b2_stageStoreImpulses);
@@ -1772,6 +1786,7 @@ class b2SolverScratch {
 	stages: StaticArray<b2SolverStage> = new StaticArray<b2SolverStage>(0);
 	bodyBlocks: StaticArray<b2SyncBlock> = new StaticArray<b2SyncBlock>(0);
 	contactBlocks: StaticArray<b2SyncBlock> = new StaticArray<b2SyncBlock>(0);
+	wideJoints: StaticArray<b2RevoluteJointWide> = b2_emptyWideJoints;
 	jointBlocks: StaticArray<b2SyncBlock> = new StaticArray<b2SyncBlock>(0);
 	graphBlocks: StaticArray<b2SyncBlock> = new StaticArray<b2SyncBlock>(0);
 
@@ -1815,6 +1830,10 @@ function b2ReserveSyncBlocks(a: StaticArray<b2SyncBlock>, count: i32): StaticArr
 
 function b2ReserveWideConstraints(a: StaticArray<b2ContactConstraintWide>, count: i32): StaticArray<b2ContactConstraintWide> {
 	return a.length >= count ? a : new StaticArray<b2ContactConstraintWide>(b2GrowCapacity(count));
+}
+
+function b2ReserveWideJoints(a: StaticArray<b2RevoluteJointWide>, count: i32): StaticArray<b2RevoluteJointWide> {
+	return a.length >= count ? a : new StaticArray<b2RevoluteJointWide>(b2GrowCapacity(count));
 }
 
 function b2ReserveContactConstraints(a: StaticArray<b2ContactConstraint>, count: i32): StaticArray<b2ContactConstraint> {
@@ -1917,7 +1936,7 @@ export function b2Solve(world: b2World, stepContext: b2StepContext): void {
 			colorContactCounts[c] = colorContactCountW;
 
 			colorJointCounts[c] = colorJointCount;
-			jointCount += colorJointCount;
+			jointCount += b2AlignFour(colorJointCount);
 
 			// Graph solver block dimensions
 			let contactDim = b2ComputeBlockCount(colorContactCountW, minContactsPerBlock, maxBlockCount);
@@ -1939,6 +1958,10 @@ export function b2Solve(world: b2World, stepContext: b2StepContext): void {
 		B2_ASSERT(b2GetWideContactConstraintByteCount(world.simdWidth) == <i32>sizeof<b2ContactConstraintWide>());
 		scratch.wideConstraints = b2ReserveWideConstraints(scratch.wideConstraints, wideContactCount);
 		let wideContactConstraints = scratch.wideConstraints;
+
+		if (ASC_FEATURE_SIMD) {
+			scratch.wideJoints = b2ReserveWideJoints(scratch.wideJoints, jointCount >> 2);
+		}
 
 		let overflow = colors[B2_OVERFLOW_INDEX];
 		let overflowCount = overflow.contactSims.length;
@@ -1989,7 +2012,8 @@ export function b2Solve(world: b2World, stepContext: b2StepContext): void {
 				jointSpan.start = jointBase;
 				jointSpan.count = color.jointSims.length;
 				jointSpan.joints = color.jointSims;
-				jointBase += color.jointSims.length;
+				color.wideJointStart = jointBase >> 2;
+				jointBase += b2AlignFour(color.jointSims.length);
 			}
 
 			// Sentinel
@@ -2146,6 +2170,8 @@ export function b2Solve(world: b2World, stepContext: b2StepContext): void {
 		stepContext.contactPrepareSpans = contactPrepareSpans;
 		stepContext.wideContactCount = wideContactCount;
 		stepContext.jointPrepareSpans = jointPrepareSpans;
+		stepContext.wideJoints = scratch.wideJoints;
+		stepContext.wideJointCount = jointCount >> 2;
 		b2AtomicStoreU32(b2StepAtomic(stepContext, SC_SYNCBITS), 0);
 		b2AtomicStoreInt(b2StepAtomic(stepContext, SC_MAINCLAIMED), 0);
 		b2AtomicStoreInt(b2StepAtomic(stepContext, SC_SLEEPINGWORKERS), 0);

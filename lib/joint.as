@@ -61,7 +61,7 @@ import { b2BroadPhase_MarkProxyMovedSerial } from "./broad_phase_core";
 import { b2ArrayData, b2BodyState, b2GetBodyFullId, b2GetBodyTransform, b2MakeBodyId, b2WakeBody } from "./body";
 import { b2DestroyContact } from "./contact";
 import { b2LinkJoint, b2UnlinkJoint } from "./island";
-import { B2_OVERFLOW_INDEX, b2CreateJointInGraph, b2RemoveJointFromGraph } from "./constraint_graph";
+import { B2_OVERFLOW_INDEX, b2CreateJointInGraph, b2GraphColor, b2RemoveJointFromGraph } from "./constraint_graph";
 import {
 	b2MergeSolverSets,
 	b2WakeSolverSet,
@@ -71,6 +71,7 @@ import {
 	b2_staticSet,
 } from "./solver_set";
 import { b2MakeSoft, b2Softness, b2SolverBlock, b2StepContext } from "./solver";
+import { b2PrepareRevoluteJointsWide, b2RevoluteJointWide, b2SolveRevoluteJointsWide, b2WarmStartRevoluteJointsWide } from "./joint_wide";
 import { b2GetWorld, b2GetWorldFromId, b2GetWorldLocked, b2World } from "./physics_world";
 import {
 	b2GetDistanceJointForce,
@@ -1942,16 +1943,41 @@ export function b2PrepareJointsTask(block: b2SolverBlock, context: b2StepContext
 		let colorStart = spans[colorIndex].start;
 		let colorEndIndex = b2MinInt(spans[colorIndex + 1].start, endIndex);
 		let joints = b2JointSimView(spans[colorIndex].joints);
+		// Spans start at multiples of four, so a color may have empty slots at its end
+		let jointCount = spans[colorIndex].count;
 
 		// Loop over color
 		for (; index < colorEndIndex; ++index) {
-			if (B2_ASSERT_ENABLED) B2_ASSERT(0 <= index - colorStart && index - colorStart < spans[colorIndex].count);
-			b2PrepareJoint(b2JointSimAddress(joints, index - colorStart), context);
+			let i = index - colorStart;
+			if (i < jointCount) {
+				b2PrepareJoint(b2JointSimAddress(joints, i), context);
+			}
+			if (ASC_FEATURE_SIMD && (i & 3) == 3) {
+				let wide = index >> 2;
+				if (i < jointCount) {
+					b2PrepareRevoluteJointsWide(context.wideJoints[wide], b2WideJointAddress(context, wide), b2JointSimAddress(joints, i - 3), context);
+				} else {
+					context.wideJoints[wide].active = false;
+				}
+			}
 		}
 
 		// Advance to next color
 		colorIndex += 1;
 	}
+}
+
+@inline function b2WideJointAddress(context: b2StepContext, index: i32): usize {
+	return changetype<usize>(context.wideJoints) + <usize>index * sizeof<b2RevoluteJointWide>();
+}
+
+// The wide joint that starts at a color's joint index, or 0. Blocks start at multiples of four.
+@inline function b2FindWideJoint(color: b2GraphColor, jointIndex: i32, context: b2StepContext): usize {
+	if ((jointIndex & 3) != 0 || jointIndex + 4 > color.jointSims.length) {
+		return 0;
+	}
+	let index = color.wideJointStart + (jointIndex >> 2);
+	return context.wideJoints[index].active ? b2WideJointAddress(context, index) : 0;
 }
 
 export function b2WarmStartJointsTask(block: b2SolverBlock, context: b2StepContext): void {
@@ -1960,6 +1986,14 @@ export function b2WarmStartJointsTask(block: b2SolverBlock, context: b2StepConte
 
 	let endIndex = block.startIndex + <i32>block.count;
 	for (let i = block.startIndex; i < endIndex; ++i) {
+		if (ASC_FEATURE_SIMD) {
+			let wide = b2FindWideJoint(color, i, context);
+			if (wide != 0) {
+				b2WarmStartRevoluteJointsWide(wide);
+				i += 3;
+				continue;
+			}
+		}
 		b2WarmStartJoint(b2JointSimAddress(joints, i), context);
 	}
 }
@@ -1974,6 +2008,14 @@ export function b2SolveJointsTask(block: b2SolverBlock, context: b2StepContext, 
 
 	let endIndex = block.startIndex + <i32>block.count;
 	for (let i = block.startIndex; i < endIndex; ++i) {
+		if (ASC_FEATURE_SIMD) {
+			let wide = b2FindWideJoint(color, i, context);
+			if (wide != 0) {
+				b2SolveRevoluteJointsWide(wide, context.inv_h, useBias);
+				i += 3;
+				continue;
+			}
+		}
 		let jointAddress = b2JointSimAddress(joints, i);
 		let jointView = b2JointSimAt(jointAddress);
 		ref joint = unchecked(jointView[0]);
