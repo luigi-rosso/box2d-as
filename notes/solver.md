@@ -53,6 +53,8 @@ sleep).
   of zero, so the gate starts its bodies unmoved and compares the constraint up to those fields.
 - The SIMD artifact integrates positions four states at a time. A group with a motion lock or a body over a
   speed limit goes through the scalar loop.
+- Finalize reads capsule and polygon points two at a time for the fat AABBs on SIMD builds. Moving bodies four at a
+  time was exact but no faster, so bodies still move one at a time.
 - Exact v128 forms come from `lib/simd.as` (mul then add, compare plus bitselect). `b2RightPerpW` is a
   negate and warm start's tangent is `0 - x`, as in C; they differ for a zero normal component.
 

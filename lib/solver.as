@@ -111,7 +111,7 @@ import {
 import { B2_OVERFLOW_INDEX, b2ConstraintGraph } from "./constraint_graph";
 import { b2SplitIslandTask } from "./island";
 import { b2TrySleepIsland, b2_awakeSet } from "./solver_set";
-import { b2ComputeFatShapeAABB, b2ComputeShapeAABB, b2ComputeShapeExtent, b2GetShapeCentroid, b2MakeShapeDistanceProxy, b2ShouldShapesCollide } from "./shape";
+import { b2ComputeFatShapeAABB, b2ComputeFatShapeAABBAt, b2ComputeShapeAABB, b2ComputeShapeExtent, b2GetShapeCentroid, b2MakeShapeDistanceProxy, b2Shape, b2ShouldShapesCollide } from "./shape";
 import { b2SensorHit, b2Visitor } from "./sensor";
 import { b2AddL, b2MulL, b2SubL, b2TransposeL } from "./simd";
 import { b2ParallelFor } from "./parallel_for";
@@ -466,6 +466,12 @@ const B_BODYMOVEINDEX = offsetof<b2Body>("bodyMoveIndex");
 const B_FLAGS = offsetof<b2Body>("flags");
 const B_TYPE = offsetof<b2Body>("type");
 const B_GENERATION = offsetof<b2Body>("generation");
+const S_NEXT = offsetof<b2Shape>("nextShapeId");
+const S_SENSORINDEX = offsetof<b2Shape>("sensorIndex");
+const S_AABBMARGIN = offsetof<b2Shape>("aabbMargin");
+const S_AABB = offsetof<b2Shape>("aabb");
+const S_LOCALCENTROID = offsetof<b2Shape>("localCentroid");
+const S_PROXYKEY = offsetof<b2Shape>("proxyKey");
 const ME_USERDATA = offsetof<b2BodyMoveEvent>("userData");
 const ME_TRANSFORM = offsetof<b2BodyMoveEvent>("transform");
 const ME_BODYID = offsetof<b2BodyMoveEvent>("bodyId");
@@ -830,25 +836,30 @@ function b2SolveContinuous(world: b2World, bodySimIndex: i32, taskContext: b2Tas
 
 	let isBullet = (load<u32>(fastBodySim + SIM_FLAGS) & b2_isBullet) != 0;
 
-	let shapeId = world.bodies[fastBodyId].headShapeId;
+	let shapes = b2ArrayData(world.shapes);
+	let fatAABBs = b2ArrayData(world.fatAABBs);
+	let headShapeId = world.bodies[fastBodyId].headShapeId;
+	let shapeId = headShapeId;
 	while (shapeId != B2_NULL_INDEX) {
 		let fastShapeId = shapeId;
-		shapeId = world.shapes[fastShapeId].nextShapeId;
+		let shape = shapes + <usize>shapeId * sizeof<b2Shape>();
+		shapeId = load<i32>(shape + S_NEXT);
 
 		context.fastShapeId = fastShapeId;
-		context.centroid1 = b2TransformPoint(xf1, world.shapes[fastShapeId].localCentroid);
-		context.centroid2 = b2TransformPoint(xf2, world.shapes[fastShapeId].localCentroid);
+		let localCentroid = load<b2Vec2>(shape + S_LOCALCENTROID);
+		context.centroid1 = b2TransformPoint(xf1, localCentroid);
+		context.centroid2 = b2TransformPoint(xf2, localCentroid);
 
-		let box1 = world.shapes[fastShapeId].aabb;
+		let box1 = load<b2AABB>(shape + S_AABB);
 
 		// xf2 is in the base frame, compute the tight box near the origin then lift to world
 		let box2 = b2OffsetAABB(b2ComputeShapeAABB(world, fastShapeId, b2MakeWorldTransform(xf2)), base);
 
 		// Store this to avoid double computation in the case there is no impact event
-		world.shapes[fastShapeId].aabb = box2;
+		store<b2AABB>(shape + S_AABB, box2);
 
 		// No continuous collision for sensors (but still need the updated bounds)
-		if (world.shapes[fastShapeId].sensorIndex != B2_NULL_INDEX) {
+		if (load<i32>(shape + S_SENSORINDEX) != B2_NULL_INDEX) {
 			continue;
 		}
 
@@ -898,26 +909,28 @@ function b2SolveContinuous(world: b2World, bodySimIndex: i32, taskContext: b2Tas
 		// Prepare AABBs for broad-phase.
 		// Even though a body is fast, it may not move much. So the AABB may not need enlargement.
 
-		shapeId = world.bodies[fastBodyId].headShapeId;
+		shapeId = headShapeId;
 		while (shapeId != B2_NULL_INDEX) {
 			// Must recompute aabb at the interpolated transform
-			let aabb = b2ComputeFatShapeAABB(world, shapeId, transform, speculativeDistance);
-			world.shapes[shapeId].aabb = aabb;
+			let shape = shapes + <usize>shapeId * sizeof<b2Shape>();
+			let aabb = b2ComputeFatShapeAABBAt(world, shapeId, shape, transform, speculativeDistance);
+			store<b2AABB>(shape + S_AABB, aabb);
 
-			if (b2AABB_Contains(world.fatAABBs[shapeId], aabb) == false) {
-				let fatAABB = b2InflateAABB(aabb, world.shapes[shapeId].aabbMargin);
-				world.fatAABBs[shapeId] = fatAABB;
+			let fat = fatAABBs + <usize>shapeId * sizeof<b2AABB>();
+			if (b2AABB_Contains(load<b2AABB>(fat), aabb) == false) {
+				let fatAABB = b2InflateAABB(aabb, load<f32>(shape + S_AABBMARGIN));
+				store<b2AABB>(fat, fatAABB);
 
 				// Regular bodies mark the hierarchy as enlarged using atomic operations.
 				// Bullets are handled separately at a later stage.
 				if (isBullet == false) {
-					b2BroadPhase_MarkProxyMoved(world.broadPhase, world.shapes[shapeId].proxyKey, fatAABB);
+					b2BroadPhase_MarkProxyMoved(world.broadPhase, load<i32>(shape + S_PROXYKEY), fatAABB);
 				} else {
 					store<u32>(fastBodySim + SIM_FLAGS, load<u32>(fastBodySim + SIM_FLAGS) | b2_enlargeBulletBounds);
 				}
 			}
 
-			shapeId = world.shapes[shapeId].nextShapeId;
+			shapeId = load<i32>(shape + S_NEXT);
 		}
 	} else {
 		// No time of impact event
@@ -927,24 +940,27 @@ function b2SolveContinuous(world: b2World, bodySimIndex: i32, taskContext: b2Tas
 		store<b2Vec2>(fastBodySim + SIM_CENTER0, load<b2Vec2>(fastBodySim + SIM_CENTER));
 
 		// Prepare AABBs for broad-phase
-		shapeId = world.bodies[fastBodyId].headShapeId;
+		shapeId = headShapeId;
 		while (shapeId != B2_NULL_INDEX) {
 			// shape->aabb is still valid from above
+			let shape = shapes + <usize>shapeId * sizeof<b2Shape>();
+			let aabb = load<b2AABB>(shape + S_AABB);
 
-			if (b2AABB_Contains(world.fatAABBs[shapeId], world.shapes[shapeId].aabb) == false) {
+			let fat = fatAABBs + <usize>shapeId * sizeof<b2AABB>();
+			if (b2AABB_Contains(load<b2AABB>(fat), aabb) == false) {
 				// Note: far from the origin the margin can be snapped to the nearest ULP.
 				// This relevant for DP mode. So we lose the broad-phase hysteresis.
-				let fatAABB = b2InflateAABB(world.shapes[shapeId].aabb, world.shapes[shapeId].aabbMargin);
-				world.fatAABBs[shapeId] = fatAABB;
+				let fatAABB = b2InflateAABB(aabb, load<f32>(shape + S_AABBMARGIN));
+				store<b2AABB>(fat, fatAABB);
 
 				if (isBullet == false) {
-					b2BroadPhase_MarkProxyMoved(world.broadPhase, world.shapes[shapeId].proxyKey, fatAABB);
+					b2BroadPhase_MarkProxyMoved(world.broadPhase, load<i32>(shape + S_PROXYKEY), fatAABB);
 				} else {
 					store<u32>(fastBodySim + SIM_FLAGS, load<u32>(fastBodySim + SIM_FLAGS) | b2_enlargeBulletBounds);
 				}
 			}
 
-			shapeId = world.shapes[shapeId].nextShapeId;
+			shapeId = load<i32>(shape + S_NEXT);
 		}
 	}
 
@@ -1002,7 +1018,8 @@ function b2FinalizeBody(world: b2World, stepContext: b2StepContext, taskContext:
 	let w = load<f32>(state + BS_W);
 	let simBodyId = load<i32>(sim + SIM_BODYID);
 
-	if (b2IsValidVec2(v) == false || b2IsValidFloat(w) == false) {
+	// A difference with itself is zero for every finite value
+	if (!((v.x - v.x) + (v.y - v.y) + (w - w) == 0.0)) {
 		result |= b2_finalizeUnstable;
 	}
 
@@ -1112,10 +1129,13 @@ function b2FinalizeBody(world: b2World, stepContext: b2StepContext, taskContext:
 	}
 
 	// Update shapes AABBs
-	let transform = load<b2Transform>(sim + SIM_TRANSFORM);
-	let isFast = (load<u32>(sim + SIM_FLAGS) & b2_isFast) != 0;
+	let transform = b2Transform(transformP, q);
+	let isFast = (simFlags & b2_isFast) != 0;
+	let shapes = b2ArrayData(world.shapes);
+	let fatAABBs = b2ArrayData(world.fatAABBs);
 	let shapeId = load<i32>(body + B_HEADSHAPEID);
 	while (shapeId != B2_NULL_INDEX) {
+		let shape = shapes + <usize>shapeId * sizeof<b2Shape>();
 		if (isFast) {
 			// For fast non-bullet bodies the AABB has already been updated in b2SolveContinuous
 			// For fast bullet bodies the AABB will be updated at a later stage
@@ -1126,22 +1146,23 @@ function b2FinalizeBody(world: b2World, stepContext: b2StepContext, taskContext:
 		} else {
 			// Update bounds for slow bodies, including slow bullets.
 
-			let aabb = b2ComputeFatShapeAABB(world, shapeId, transform, speculativeDistance);
-			world.shapes[shapeId].aabb = aabb;
+			let aabb = b2ComputeFatShapeAABBAt(world, shapeId, shape, transform, speculativeDistance);
+			store<b2AABB>(shape + S_AABB, aabb);
 
-			if (b2AABB_Contains(world.fatAABBs[shapeId], aabb) == false) {
-				let fatAABB = b2InflateAABB(aabb, world.shapes[shapeId].aabbMargin);
-				world.fatAABBs[shapeId] = fatAABB;
+			let fat = fatAABBs + <usize>shapeId * sizeof<b2AABB>();
+			if (b2AABB_Contains(load<b2AABB>(fat), aabb) == false) {
+				let fatAABB = b2InflateAABB(aabb, load<f32>(shape + S_AABBMARGIN));
+				store<b2AABB>(fat, fatAABB);
 
 				// Mark the hierarchy as enlarged using atomic operations.
-				b2BroadPhase_MarkProxyMoved(world.broadPhase, world.shapes[shapeId].proxyKey, fatAABB);
+				b2BroadPhase_MarkProxyMoved(world.broadPhase, load<i32>(shape + S_PROXYKEY), fatAABB);
 
 				// Bit-set to keep the move array sorted
 				b2SetBit(enlargedSimBitSet, <u32>simIndex);
 			}
 		}
 
-		shapeId = world.shapes[shapeId].nextShapeId;
+		shapeId = load<i32>(shape + S_NEXT);
 	}
 
 	return result;
