@@ -112,6 +112,7 @@ import { b2SplitIslandTask } from "./island";
 import { b2TrySleepIsland, b2_awakeSet } from "./solver_set";
 import { b2ComputeFatShapeAABB, b2ComputeShapeAABB, b2ComputeShapeExtent, b2GetShapeCentroid, b2MakeShapeDistanceProxy, b2ShouldShapesCollide } from "./shape";
 import { b2SensorHit, b2Visitor } from "./sensor";
+import { b2AddL, b2MulL, b2SubL, b2TransposeL } from "./simd";
 import { b2ParallelFor } from "./parallel_for";
 import { b2TaskContext, b2World } from "./physics_world";
 
@@ -508,6 +509,39 @@ function b2IntegrateVelocitiesTask(block: b2SolverBlock, context: b2StepContext)
 	}
 }
 
+// Four states at once. Returns false, having written nothing, when one is locked or over a speed limit.
+@inline function b2IntegratePositions4(p: usize, h: f32, maxLinearSpeedSquared: f32, maxAngularSpeedSquared: f32): bool {
+	const SIZE = sizeof<b2BodyState>();
+	let r0 = b2TransposeL<v128>(v128.load(p), v128.load(p + SIZE), v128.load(p + 2 * SIZE), v128.load(p + 3 * SIZE));
+	let vX = r0.c0;
+	let vY = r0.c1;
+	let w = r0.c2;
+	let locked = v128.and(r0.c3, i32x4.splat(<i32>(b2_lockLinearX | b2_lockLinearY | b2_lockAngularZ)));
+	let fast = f32x4.gt(b2AddL(b2MulL(vX, vX), b2MulL(vY, vY)), f32x4.splat(maxLinearSpeedSquared));
+	let spinning = f32x4.gt(b2MulL(w, w), f32x4.splat(maxAngularSpeedSquared));
+	if (v128.any_true(v128.or(locked, v128.or(fast, spinning)))) {
+		return false;
+	}
+
+	let d = p + BS_DP;
+	let r1 = b2TransposeL<v128>(v128.load(d), v128.load(d + SIZE), v128.load(d + 2 * SIZE), v128.load(d + 3 * SIZE));
+	let hW = f32x4.splat(h);
+	let angle = b2MulL(hW, w);
+
+	// b2IntegrateRotation
+	let c = b2SubL(r1.c2, b2MulL(angle, r1.c3));
+	let s = b2AddL(r1.c3, b2MulL(angle, r1.c2));
+	let mag = f32x4.sqrt(b2AddL(b2MulL(s, s), b2MulL(c, c)));
+	let invMag = v128.and(f32x4.div(f32x4.splat(1.0), mag), f32x4.gt(mag, f32x4.splat(0.0)));
+
+	let o = b2TransposeL<v128>(b2AddL(r1.c0, b2MulL(hW, vX)), b2AddL(r1.c1, b2MulL(hW, vY)), b2MulL(c, invMag), b2MulL(s, invMag));
+	v128.store(d, o.c0);
+	v128.store(d + SIZE, o.c1);
+	v128.store(d + 2 * SIZE, o.c2);
+	v128.store(d + 3 * SIZE, o.c3);
+	return true;
+}
+
 @noinline
 function b2IntegratePositionsTask(block: b2SolverBlock, context: b2StepContext): void {
 	let states = b2ArrayData(context.states);
@@ -518,7 +552,19 @@ function b2IntegratePositionsTask(block: b2SolverBlock, context: b2StepContext):
 	let maxAngularSpeedSquared = maxAngularSpeed * maxAngularSpeed;
 
 	let endIndex = block.startIndex + <i32>block.count;
+	let nextWide = block.startIndex;
 	for (let i = block.startIndex; i < endIndex; ++i) {
+		if (ASC_FEATURE_SIMD && i == nextWide) {
+			while (i + 4 <= endIndex && b2IntegratePositions4(states + <usize>i * sizeof<b2BodyState>(), h, maxLinearSpeedSquared, maxAngularSpeedSquared)) {
+				i += 4;
+			}
+			if (i == endIndex) {
+				break;
+			}
+			// A refused group goes one at a time
+			nextWide = i + 4;
+		}
+
 		let state = states + <usize>i * sizeof<b2BodyState>();
 
 		let v = load<b2Vec2>(state + BS_V);

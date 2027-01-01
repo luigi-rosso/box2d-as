@@ -51,6 +51,8 @@ sleep).
 - Each point keeps the separation relax computed in two fields C does not have, after C's last one. Push and
   restitution load it, since positions only move between push and relax. Prepare fills it from delta positions
   of zero, so the gate starts its bodies unmoved and compares the constraint up to those fields.
+- The SIMD artifact integrates positions four states at a time. A group with a motion lock or a body over a
+  speed limit goes through the scalar loop.
 - Exact v128 forms come from `lib/simd.as` (mul then add, compare plus bitselect). `b2RightPerpW` is a
   negate and warm start's tangent is `0 - x`, as in C; they differ for a zero normal component.
 
